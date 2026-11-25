@@ -351,8 +351,9 @@ static int wdt_nct_feed(const struct device *dev, int channel_id)
 	struct wdt_nct_data *const data = dev->data;
 	struct twd_reg *const inst = HAL_INSTANCE(dev);
 
-	/* Only channel 0 exists; it must have an installed timeout */
-	if (channel_id != 0 || !data->timeout_installed) {
+	/* A feed starts a stopped watchdog using the previous WDCNT value. */
+	if (channel_id != 0 || !data->timeout_installed ||
+	    !IS_BIT_SET(inst->T0CSR, NCT_T0CSR_WD_RUN)) {
 		return -EINVAL;
 	}
 
