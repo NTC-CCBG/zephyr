@@ -20,12 +20,16 @@
  * (32kHz)    |     (TWCP 1:32)     | |  |     (TWDT0)     |           Event
  *            +---------------------+ |  +-----------------+
  *  +---------------------------------+
- *  |
+ *  |  T0IN = 1024 Hz
  *  |    +-------------------+    +-----------------+
  *  +--->| Watchdog Prescale |--->| 8-Bit Watchdog  |-----> Watchdog Event/Reset
- *       |    (WDCP 1:32)    |    | Counter (WDCNT) |       after n clocks
+ *       |    (WDCP 1:128)   |    | Counter (WDCNT) |       after n clocks
  *       +-------------------+    +-----------------+
+ *         watchdog tick = 128 / 1024 Hz = 125 ms
  *
+ * The watchdog event always generates a Watchdog reset (Core Domain reset).
+ * The hardware has no interrupt-only or CPU-core-only reset mode, so only
+ * WDT_FLAG_RESET_SOC is supported.
  */
 
 #include "soc_miwu.h"
@@ -45,17 +49,44 @@ LOG_MODULE_REGISTER(wdt_nct, CONFIG_WDT_LOG_LEVEL);
 /* Watchdog operating frequency is fixed to LFCLK (32.768) kHz */
 #define NCT_WDT_CLK 32768
 
-/*
- * Maximum watchdog window time. Since the watchdog counter is 8-bits, maximum
- * time supported by nct watchdog is 256 * (32 * 128) / 32768 = 32 sec.
- */
-#define NCT_WDT_MAX_WND_TIME 32000UL
+/* Prescalers programmed in wdt_nct_init(): TWCP = 2^5, WDCP = 2^7 */
+#define NCT_WDT_TWCP_DIV 32UL
+#define NCT_WDT_WDCP_DIV 128UL
+
+/* Watchdog tick: 32 * 128 / 32768 Hz = 125 ms (exact) */
+#define NCT_WDT_TICK_MS (NCT_WDT_TWCP_DIV * NCT_WDT_WDCP_DIV * 1000UL / NCT_WDT_CLK)
+
+/* WDCNT is an 8-bit preset register; 00h is invalid. */
+#define NCT_WDT_WDCNT_MAX 0xffUL
 
 /*
- * Minimum watchdog window time. Ensure we have waited at least 3 watchdog
- * clocks since touching WD timer. 3 / (32768 / 1024) HZ = 93.75 ms
+ * The watchdog prescaler is free running, so the first watchdog tick after a
+ * touch can occur anywhere between 0 and one tick later. One extra tick is
+ * added to WDCNT so that the reset never occurs earlier than requested.
  */
-#define NCT_WDT_MIN_WND_TIME 100UL
+#define NCT_WDT_PHASE_CYCLES 1UL
+
+/*
+ * WDCNT = ceil(timeout / tick) + CONFIG_WDT_NCT_DELAY_CYCLES + phase cycle.
+ * Maximum timeout so that WDCNT still fits in 8 bits:
+ * (255 - DELAY_CYCLES - 1) * 125 ms (31625 ms with DELAY_CYCLES = 1).
+ */
+#define NCT_WDT_MAX_TIMEOUT_MS                                                 \
+	((NCT_WDT_WDCNT_MAX - CONFIG_WDT_NCT_DELAY_CYCLES - NCT_WDT_PHASE_CYCLES) * \
+	 NCT_WDT_TICK_MS)
+
+BUILD_ASSERT(NCT_WDT_TICK_MS * NCT_WDT_CLK ==
+	     NCT_WDT_TWCP_DIV * NCT_WDT_WDCP_DIV * 1000UL,
+	     "Watchdog tick is not an integer number of milliseconds");
+BUILD_ASSERT(CONFIG_WDT_NCT_DELAY_CYCLES + NCT_WDT_PHASE_CYCLES < NCT_WDT_WDCNT_MAX,
+	     "CONFIG_WDT_NCT_DELAY_CYCLES too large");
+
+/*
+ * The first byte of the stop sequence may only be written after three
+ * watchdog clock cycles following the last touch are complete.
+ * 3 * 125 ms = 375 ms, plus 1 ms to cover k_uptime_get() granularity.
+ */
+#define NCT_WDT_STOP_WAIT_MS (3UL * NCT_WDT_TICK_MS + 1UL)
 
 /* Timeout for reloading and restarting Timer 0. (Unit:ms) */
 #define NCT_T0CSR_RST_TIMEOUT 2
@@ -180,6 +211,15 @@ static int wdt_nct_install_timeout(const struct device *dev,
 		return -EBUSY;
 	}
 
+	/*
+	 * The watchdog event always generates a Watchdog (Core Domain) reset.
+	 * Reset-none and CPU-core-only reset are not supported by hardware.
+	 */
+	if (cfg->flags != WDT_FLAG_RESET_SOC) {
+		data->timeout_installed = false;
+		return -ENOTSUP;
+	}
+
 	/* No window watchdog support */
 	if (cfg->window.min != 0) {
 		data->timeout_installed = false;
@@ -187,12 +227,12 @@ static int wdt_nct_install_timeout(const struct device *dev,
 	}
 
 	/*
-	 * Since the watchdog counter in nct series is 8-bits, maximum time
-	 * supported by it is 256 * (32 * 32) / 32768 = 8 sec. This makes the
-	 * allowed range of 1-8000 in milliseconds. Check if the provided value
-	 * is within this range.
+	 * WDCNT is 8 bits and one watchdog tick is 125 ms. Including delay
+	 * cycles and phase compensation, the allowed range is
+	 * 1 .. NCT_WDT_MAX_TIMEOUT_MS. Out-of-range values are rejected,
+	 * never clamped.
 	 */
-	if (cfg->window.max > NCT_WDT_MAX_WND_TIME || cfg->window.max == 0) {
+	if (cfg->window.max > NCT_WDT_MAX_TIMEOUT_MS || cfg->window.max == 0) {
 		data->timeout_installed = false;
 		return -EINVAL;
 	}
@@ -212,10 +252,8 @@ static int wdt_nct_setup(const struct device *dev, uint8_t options)
 	struct twd_reg *const inst = HAL_INSTANCE(dev);
 	const struct wdt_nct_config *const config = dev->config;
 	struct wdt_nct_data *const data = dev->data;
+	uint32_t wdcnt;
 	int rv;
-
-	/* Disable irq of t0-out expired event first */
-	nct_miwu_irq_disable(&config->t0out);
 
 	if (!data->timeout_installed) {
 		LOG_ERR("No valid WDT timeout installed");
@@ -232,6 +270,9 @@ static int wdt_nct_setup(const struct device *dev, uint8_t options)
 		return -ENOTSUP;
 	}
 
+	/* Disable irq of t0-out expired event before reprogramming */
+	nct_miwu_irq_disable(&config->t0out);
+
 	/* Stall the WDT counter when halted by debugger */
 	if ((options & WDT_OPT_PAUSE_HALTED_BY_DBG) != 0) {
 		nct_dbg_freeze_enable(true);
@@ -245,11 +286,21 @@ static int wdt_nct_setup(const struct device *dev, uint8_t options)
 	 */
 
 	inst->TWDT0 = MAX(DIV_ROUND_UP(data->timeout * NCT_WDT_CLK,
-				32 * 1000) - 1, 1);
+				NCT_WDT_TWCP_DIV * 1000) - 1, 1);
 
-	/* Configure 8-bit watchdog counter */
-	inst->WDCNT = MIN(DIV_ROUND_UP(data->timeout, 128) +
-					CONFIG_WDT_NCT_DELAY_CYCLES, 0xff);
+	/*
+	 * Configure 8-bit watchdog counter. Round the timeout up to whole
+	 * 125 ms ticks, then add the delay cycles (window for the T0OUT
+	 * pre-warning callback) and one phase-compensation tick. The range is
+	 * already validated in install_timeout, so no clamping is needed.
+	 */
+	wdcnt = DIV_ROUND_UP(data->timeout, NCT_WDT_TICK_MS) +
+		CONFIG_WDT_NCT_DELAY_CYCLES + NCT_WDT_PHASE_CYCLES;
+	__ASSERT_NO_MSG(wdcnt <= NCT_WDT_WDCNT_MAX);
+
+	/* Writing WDCNT starts (touches) the watchdog */
+	inst->WDCNT = (uint8_t)wdcnt;
+	data->last_watchdog_touch = k_uptime_get();
 
 	LOG_DBG("WDT setup: TWDT0, WDCNT are %d, %d", inst->TWDT0, inst->WDCNT);
 
@@ -272,10 +323,10 @@ static int wdt_nct_disable(const struct device *dev)
 	struct twd_reg *const inst = HAL_INSTANCE(dev);
 
 	/*
-	 * Ensure we have waited at least 3 watchdog ticks before
-	 * stopping watchdog
+	 * Ensure we have waited at least 3 watchdog ticks (3 * 125 ms) since
+	 * the last touch (setup or feed) before stopping watchdog
 	 */
-	while (k_uptime_get() - data->last_watchdog_touch < NCT_WDT_MIN_WND_TIME) {
+	while (k_uptime_get() - data->last_watchdog_touch < NCT_WDT_STOP_WAIT_MS) {
 		continue;
 	}
 
@@ -297,9 +348,13 @@ static int wdt_nct_disable(const struct device *dev)
 
 static int wdt_nct_feed(const struct device *dev, int channel_id)
 {
-	ARG_UNUSED(channel_id);
 	struct wdt_nct_data *const data = dev->data;
 	struct twd_reg *const inst = HAL_INSTANCE(dev);
+
+	/* Only channel 0 exists; it must have an installed timeout */
+	if (channel_id != 0 || !data->timeout_installed) {
+		return -EINVAL;
+	}
 
 	/* Feed watchdog by writing 5Ch to WDSDM */
 	inst->WDSDM = 0x5C;
@@ -342,8 +397,8 @@ static int wdt_nct_init(const struct device *dev)
 		      BIT(NCT_T0CSR_TESDIS);
 	/*
 	 * Plan clock frequency of T0 timer and watchdog timer as below:
-	 * - T0 Timer freq is LFCLK/32 Hz
-	 * - Watchdog freq is T0CLK/32 Hz (ie. LFCLK/1024 Hz)
+	 * - T0 Timer freq is LFCLK/32 Hz (T0IN = 1024 Hz)
+	 * - Watchdog freq is T0IN/128 Hz (ie. LFCLK/4096 = 8 Hz, 125 ms tick)
 	 */
 	inst->TWCP = 0x05; /* Prescaler is 32 in T0 Timer */
 	inst->WDCP = 0x07; /* Prescaler is 128 in Watchdog Timer */

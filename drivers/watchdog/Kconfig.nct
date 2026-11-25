@@ -15,9 +15,12 @@ config WDT_NCT
 config WDT_NCT_DELAY_CYCLES
 	int "Number of delay cycles before generating watchdog event/signal"
 	depends on WDT_NCT
-	range 1 255
+	range 1 253
 	default 1
 	help
 	  This option defines the window in which a watchdog event must be
-	  handled, in units of 31ms. After this time window, the watchdog reset
-	  triggers immediately.
+	  handled, in units of watchdog ticks (125 ms). After this time window,
+	  the watchdog reset triggers immediately. These cycles are added to
+	  the 8-bit WDCNT preset together with one phase-compensation tick, so
+	  the maximum supported timeout is (254 - WDT_NCT_DELAY_CYCLES) * 125 ms
+	  (31625 ms with the default value).
