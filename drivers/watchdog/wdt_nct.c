@@ -377,10 +377,6 @@ static int wdt_nct_init(const struct device *dev)
 {
 	struct twd_reg *const inst = HAL_INSTANCE(dev);
 
-#ifdef CONFIG_WDT_DISABLE_AT_BOOT
-	wdt_nct_disable(dev);
-#endif
-
 	/*
 	 * TWCFG (Timer Watchdog Configuration) setting
 	 * [7:6]- Reserved = 0
