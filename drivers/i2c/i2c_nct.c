@@ -40,6 +40,16 @@ LOG_MODULE_REGISTER(i2c_nct, LOG_LEVEL_ERR);
 /* Data abort timeout */
 #define ABORT_TIMEOUT 10000
 
+/* Bus recovery: polling interval and limits (unit: us) */
+#define I2C_RECOVER_BUS_DELAY_US 5
+#define I2C_RECOVER_SCL_TIMEOUT_US 1000
+#define I2C_RECOVER_STEP_TIMEOUT_US 2000
+/* Bus recovery: max SCL cycles to release SDA, max START attempts */
+#define I2C_RECOVER_SCL_CYCLES 9
+#define I2C_RECOVER_START_RETRY 9
+/* Bus recovery: address byte sent after START, reserved address 0x7F (write) */
+#define I2C_RECOVER_ADDR_BYTE (0x7F << 1)
+
 /* I2C operation state */
 enum i2c_nct_oper_state {
 	I2C_NCT_OPER_STA_IDLE,
@@ -899,11 +909,154 @@ static int i2c_nct_transfer(const struct device *dev, struct i2c_msg *msgs,
 	return ret;
 }
 
+static inline bool i2c_nct_scl_sda_both_high(const struct device *dev)
+{
+	struct i2c_reg *const inst = I2C_INSTANCE(dev);
+	const uint8_t lvl = BIT(NCT_SMBnCTL3_SCL_LVL) | BIT(NCT_SMBnCTL3_SDA_LVL);
+
+	return (inst->SMBnCTL3 & lvl) == lvl;
+}
+
+/*
+ * Release SDA with SCL cycles, then synchronize all targets with a
+ * START, address and STOP sequence (SMB Usage Hints #5, steps b-h).
+ * The SMB interrupt is disabled, so all steps are polled.
+ */
+static void i2c_nct_recover_sequence(const struct device *dev)
+{
+	struct i2c_reg *const inst = I2C_INSTANCE(dev);
+	bool done;
+	int i;
+
+	/* b, c: toggle SCL until the target releases SDA */
+	for (i = 0; i < I2C_RECOVER_SCL_CYCLES; i++) {
+		if (IS_BIT_SET(inst->SMBnCST, NCT_SMBnCST_TSDA)) {
+			break;
+		}
+		/* Write TGSCL only, a read-modify-write would also clear BB */
+		inst->SMBnCST = BIT(NCT_SMBnCST_TGSCL);
+		done = WAIT_FOR(!IS_BIT_SET(inst->SMBnCST, NCT_SMBnCST_TGSCL),
+				I2C_RECOVER_STEP_TIMEOUT_US,
+				k_busy_wait(I2C_RECOVER_BUS_DELAY_US));
+		if (!done) {
+			LOG_ERR("Recover: SCL toggle timeout");
+			return;
+		}
+	}
+
+	if (!IS_BIT_SET(inst->SMBnCST, NCT_SMBnCST_TSDA)) {
+		LOG_ERR("Recover SDA fail");
+		return;
+	}
+
+	/* d, e, f: clear BB and BER, then retry START until module is master */
+	done = false;
+	for (i = 0; i < I2C_RECOVER_START_RETRY && !done; i++) {
+		inst->SMBnST = BIT(NCT_SMBnST_BER);
+		inst->SMBnCST = BIT(NCT_SMBnCST_BB);
+		inst->SMBnCTL1 = BIT(NCT_SMBnCTL1_STASTRE) | BIT(NCT_SMBnCTL1_START);
+		done = WAIT_FOR((inst->SMBnST & (BIT(NCT_SMBnST_MASTER) | BIT(NCT_SMBnST_SDAST))) ==
+				(BIT(NCT_SMBnST_MASTER) | BIT(NCT_SMBnST_SDAST)),
+				I2C_RECOVER_STEP_TIMEOUT_US,
+				k_busy_wait(I2C_RECOVER_BUS_DELAY_US));
+	}
+	if (!done) {
+		LOG_ERR("Recover: START fail");
+		return;
+	}
+
+	/* g: send an address byte, the bus stalls after its ACK/NACK */
+	inst->SMBnSDA = I2C_RECOVER_ADDR_BYTE;
+	done = WAIT_FOR(inst->SMBnST & (BIT(NCT_SMBnST_STASTR) | BIT(NCT_SMBnST_NEGACK) |
+					BIT(NCT_SMBnST_BER)),
+			I2C_RECOVER_STEP_TIMEOUT_US, k_busy_wait(I2C_RECOVER_BUS_DELAY_US));
+	if (!done || IS_BIT_SET(inst->SMBnST, NCT_SMBnST_BER)) {
+		LOG_ERR("Recover: address fail");
+		return;
+	}
+
+	/* h: set STOP before clearing the stall flag, then wait for the STOP */
+	i2c_nct_stop(dev);
+	inst->SMBnST = BIT(NCT_SMBnST_STASTR) | BIT(NCT_SMBnST_NEGACK);
+	done = WAIT_FOR(!IS_BIT_SET(inst->SMBnCTL1, NCT_SMBnCTL1_STOP),
+			I2C_RECOVER_STEP_TIMEOUT_US, k_busy_wait(I2C_RECOVER_BUS_DELAY_US));
+	if (!done) {
+		LOG_ERR("Recover: STOP fail");
+	}
+}
+
+static int i2c_nct_recover_bus(const struct device *dev)
+{
+	const struct i2c_nct_config *const config = dev->config;
+	struct i2c_reg *const inst = I2C_INSTANCE(dev);
+	struct i2c_nct_data *const data = dev->data;
+	uint8_t ctl1_int;
+	uint8_t timeout_en;
+	int ret = 0;
+
+	if (i2c_nct_mutex_lock(dev, I2C_WAITING_TIME) != 0) {
+		return -EBUSY;
+	}
+
+	/* Do not break a controller or target transaction in progress */
+	if ((data->ctrl_oper_state != I2C_NCT_OPER_STA_IDLE) ||
+	    (data->target_oper_state == I2C_NCT_OPER_STA_WRITE) ||
+	    (data->target_oper_state == I2C_NCT_OPER_STA_READ) ||
+	    (data->target_oper_state == I2C_NCT_OPER_STA_QUICK)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	/* Nothing to recover if the bus is idle */
+	if (i2c_nct_scl_sda_both_high(dev) && !IS_BIT_SET(inst->SMBnCST, NCT_SMBnCST_BB)) {
+		goto unlock;
+	}
+
+	irq_disable(config->irq);
+	ctl1_int = inst->SMBnCTL1 & (BIT(NCT_SMBnCTL1_INTEN) | BIT(NCT_SMBnCTL1_EOBINTE) |
+				     BIT(NCT_SMBnCTL1_GCMEN) | BIT(NCT_SMBnCTL1_NMINTE));
+	timeout_en = inst->TIMEOUT_EN;
+
+	/* a: disable DMA, then disable and re-enable the module (not addressed) */
+	inst->DMA_CTRL = BIT(NCT_DMA_CTRL_DMA_INT_CLR);
+	inst->SMBnCTL2 &= ~BIT(NCT_SMBnCTL2_ENABLE);
+	inst->SMBnCTL2 |= BIT(NCT_SMBnCTL2_ENABLE);
+
+	/* SCL low: wait in case a target stretches the clock, it must release SCL */
+	if (!WAIT_FOR(IS_BIT_SET(inst->SMBnCTL3, NCT_SMBnCTL3_SCL_LVL),
+		      I2C_RECOVER_SCL_TIMEOUT_US, k_busy_wait(I2C_RECOVER_BUS_DELAY_US))) {
+		LOG_ERR("Recover SCL fail");
+	} else {
+		i2c_nct_recover_sequence(dev);
+	}
+
+	/* Back to "not addressed" state, then restore interrupts and timeout */
+	inst->SMBnCTL2 &= ~BIT(NCT_SMBnCTL2_ENABLE);
+	inst->SMBnCTL2 |= BIT(NCT_SMBnCTL2_ENABLE);
+	inst->DMA_CTRL = BIT(NCT_DMA_CTRL_DMA_INT_CLR);
+	inst->SMBnCTL1 = ctl1_int;
+	inst->TIMEOUT_EN = timeout_en;
+
+	if (!i2c_nct_scl_sda_both_high(dev)) {
+		ret = -EBUSY;
+	}
+
+	data->ctrl_oper_state = I2C_NCT_OPER_STA_IDLE;
+	k_sem_reset(&data->sync_sem);
+	irq_enable(config->irq);
+
+unlock:
+	i2c_nct_mutex_unlock(dev);
+
+	return ret;
+}
+
 static DEVICE_API(i2c, i2c_nct_driver_api) = {
 	.configure = i2c_nct_configure,
 	.transfer = i2c_nct_transfer,
 	.target_register = i2c_nct_target_register,
 	.target_unregister = i2c_nct_target_unregister,
+	.recover_bus = i2c_nct_recover_bus,
 };
 
 
