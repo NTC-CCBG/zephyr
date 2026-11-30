@@ -497,7 +497,7 @@ struct spip_reg {
 #define NCT_CTL_SPIEN			(0)
 
 /* 0x04: SPI_CLKDIV fields */
-#define NCT_CLKDIV_DIVIDER		FIELD(0, 10)
+#define NCT_CLKDIV_DIVIDER		FIELD(0, 8)
 
 /* 0x08: SPI_SSCTL fields */
 #define NCT_SSCTL_SLVTOCNT		(16)

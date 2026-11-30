@@ -25,7 +25,7 @@ LOG_MODULE_REGISTER(spi_nct_spip, CONFIG_SPI_LOG_LEVEL);
 #define SPI_NCT_SPIP_QUAD                   0x2
 
 /* The max allowed prescaler divider */
-#define SPI_NCT_MAX_PRESCALER_DIV 1023
+#define SPI_NCT_MAX_PRESCALER_DIV UINT8_MAX
 
 struct spi_nct_spip_data {
 	struct spi_context ctx;
@@ -42,7 +42,7 @@ struct spi_nct_spip_cfg {
 
 static int spi_nct_spip_configure(const struct device *dev, const struct spi_config *spi_cfg)
 {
-	uint8_t prescaler_divider;
+	uint32_t prescaler_divider;
 	const struct spi_nct_spip_cfg *const config = dev->config;
 	struct spi_nct_spip_data *const data = dev->data;
 	struct spip_reg *const reg_base = config->reg_base;
@@ -52,6 +52,11 @@ static int spi_nct_spip_configure(const struct device *dev, const struct spi_con
 	if (spi_context_configured(&data->ctx, spi_cfg)) {
 		/* This configuration is already in use */
 		return 0;
+	}
+
+	if (spi_cfg->frequency == 0U) {
+		LOG_ERR("SPI frequency must be non-zero");
+		return -EINVAL;
 	}
 
 	if (operation & SPI_FULL_DUPLEX) {
@@ -168,12 +173,10 @@ static int spi_nct_spip_configure(const struct device *dev, const struct spi_con
 	reg_base->SPIP_SSCTL &= ~BIT(NCT_SSCTL_AUTOSS);
 
 	/* Set the SPI frequency */
-	prescaler_divider = data->src_clock_freq / spi_cfg->frequency;
-	if (prescaler_divider >= 1) {
-		prescaler_divider -= 1;
-	}
-	if (prescaler_divider >= SPI_NCT_MAX_PRESCALER_DIV) {
-		LOG_ERR("SPI divider %d exceeds the max allowed value %d.", prescaler_divider,
+	/* Round the divider up so the SPI clock never exceeds the requested rate */
+	prescaler_divider = DIV_ROUND_UP(data->src_clock_freq, spi_cfg->frequency) - 1U;
+	if (prescaler_divider > SPI_NCT_MAX_PRESCALER_DIV) {
+		LOG_ERR("SPI divider %u exceeds the max allowed value %u.", prescaler_divider,
 			SPI_NCT_MAX_PRESCALER_DIV);
 		return -ENOTSUP;
 	}
