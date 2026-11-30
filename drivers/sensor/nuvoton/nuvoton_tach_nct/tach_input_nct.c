@@ -19,6 +19,7 @@
  *   - Underflow detected  -> switch to this pin, restart counter -> return  0
  *                            (caller sees 0 RPM = fan stopped)
  *   - Wrong pin active    -> switch to this pin                  -> return -EBUSY
+ *   - First capture       -> discard (taken after a pin switch)  -> return -EBUSY
  *   - Capture ready       -> read counter, compute capture       -> return  0
  *   - No event yet        ->                                        return -EBUSY
  *
@@ -47,6 +48,7 @@ struct tach_input_config {
 /* Per-instance runtime data */
 struct tach_input_data {
 	uint32_t capture; /* last valid captured count (CNT_MAX - TCRA) */
+	bool discard_capture; /* drop the first capture after a pin switch */
 };
 
 /* Pin-switch helper (must be called with MFT spinlock held) */
@@ -109,6 +111,12 @@ static int tach_input_nct_sample_fetch(const struct device *dev,
 		mft_switch_pin(inst, mft_data, config->pin_select, config->sample_clk);
 		mft_data->current_pin = config->pin_select;
 		mft_data->current_sample_clk = config->sample_clk;
+		/*
+		 * The TAn debouncer only follows the new pin ~500 us after the
+		 * switch, so a level change between the pins is captured as an
+		 * edge. The first capture after a switch is not a valid period.
+		 */
+		data->discard_capture = true;
 		k_spin_unlock(&mft_data->lock, key);
 		return -EBUSY;
 	}
@@ -126,6 +134,11 @@ static int tach_input_nct_sample_fetch(const struct device *dev,
 		uint16_t raw = inst->TCRA;
 
 		inst->TECLR = BIT(NCT_TECLR_TACLR) | BIT(NCT_TECLR_TCCLR);
+		if (data->discard_capture) {
+			data->discard_capture = false;
+			k_spin_unlock(&mft_data->lock, key);
+			return -EBUSY;
+		}
 		k_spin_unlock(&mft_data->lock, key);
 		data->capture = NCT_TACHO_CNT_MAX - raw;
 		return 0;
