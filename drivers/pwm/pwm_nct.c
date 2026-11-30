@@ -9,6 +9,7 @@
 #include <zephyr/drivers/pinctrl.h>
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/dt-bindings/clock/nct_clock.h>
+#include <zephyr/dt-bindings/pwm/nct_pwm.h>
 #include <zephyr/drivers/clock_control.h>
 #include <zephyr/kernel.h>
 #include <soc.h>
@@ -31,8 +32,6 @@ LOG_MODULE_REGISTER(pwm_nct, LOG_LEVEL_ERR);
 
 /* PWM heart-beat mode selection */
 #define NCT_PWM_HBM_NORMAL         0
-
-#define PWM_TYPE_ODPPMSK 0x80
 
 /* Device config */
 struct pwm_nct_config {
@@ -80,6 +79,13 @@ static int pwm_nct_configure(const struct device *dev, uint32_t cycles)
 	return 0;
 }
 
+static void pwm_nct_stop(struct pwm_reg *inst, uint32_t ctl, uint8_t ctlex)
+{
+	/* Switch PWM off first; PWMCTLEX may be modified only while PWR is 0. */
+	inst->PWMCTL = ctl & ~BIT(NCT_PWMCTL_PWR);
+	inst->PWMCTLEX = ctlex;
+}
+
 /* PWM api functions */
 static int pwm_nct_set_cycles(const struct device *dev, uint32_t channel,
 			       uint32_t period_cycles, uint32_t pulse_cycles,
@@ -90,11 +96,12 @@ static int pwm_nct_set_cycles(const struct device *dev, uint32_t channel,
 	const struct pwm_nct_config *config = dev->config;
 	struct pwm_nct_data *const data = dev->data;
 	struct pwm_reg *inst = config->base;
-	int prescaler;
+	uint32_t prescaler;
 	uint32_t ctl;
 	uint32_t ctr;
 	uint32_t dcr;
 	uint32_t prsc;
+	uint8_t ctlex;
 
 	ctl = inst->PWMCTL | BIT(NCT_PWMCTL_PWR);
 
@@ -105,18 +112,12 @@ static int pwm_nct_set_cycles(const struct device *dev, uint32_t channel,
 		ctl &= ~BIT(NCT_PWMCTL_INVP);
 	}
 
-	/* Select PWM type*/
-	if (flags & PWM_TYPE_ODPPMSK) {
-		inst->PWMCTLEX |= BIT(NCT_PWMCTLEX_OD_OUT);
+	/* Select PWM output type (applied while PWR is 0 only) */
+	ctlex = inst->PWMCTLEX;
+	if (flags & PWM_NCT_OPEN_DRAIN) {
+		ctlex |= BIT(NCT_PWMCTLEX_OD_OUT);
 	} else {
-		inst->PWMCTLEX &= ~BIT(NCT_PWMCTLEX_OD_OUT);
-	}
-
-	/* If pulse_cycles is 0, switch PWM off and return. */
-	if (pulse_cycles == 0) {
-		ctl &= ~BIT(NCT_PWMCTL_PWR);
-		inst->PWMCTL = ctl;
-		return 0;
+		ctlex &= ~BIT(NCT_PWMCTLEX_OD_OUT);
 	}
 
 	/*
@@ -125,8 +126,18 @@ static int pwm_nct_set_cycles(const struct device *dev, uint32_t channel,
 	 * Then prescaler = ceil (period_cycles / pwm_max_period_cycles)
 	 */
 	prescaler = DIV_ROUND_UP(period_cycles, NCT_PWM_MAX_PERIOD_CYCLES);
-	if (prescaler > NCT_PWM_MAX_PRESCALER) {
+	if (pulse_cycles != 0 && prescaler > NCT_PWM_MAX_PRESCALER) {
 		return -EINVAL;
+	}
+
+	/*
+	 * If pulse_cycles is 0, switch PWM off and return. A pulse shorter than
+	 * one prescaled clock cannot be generated and would underflow DCR, so
+	 * round it down to 0% as well.
+	 */
+	if (pulse_cycles == 0 || pulse_cycles < prescaler) {
+		pwm_nct_stop(inst, ctl, ctlex);
+		return 0;
 	}
 
 	/* Set PWM prescaler. */
@@ -138,13 +149,14 @@ static int pwm_nct_set_cycles(const struct device *dev, uint32_t channel,
 	/* Set PWM pulse cycles. */
 	dcr = (pulse_cycles / prescaler) - 1;
 
-	LOG_DBG("freq %d, pre %d, period %d, pulse %d",
+	LOG_DBG("freq %u, pre %u, period %u, pulse %u",
 		data->cycles_per_sec / period_cycles, prsc, ctr, dcr);
 
 	/* Reconfigure only if necessary. */
-	if (inst->PWMCTL != ctl || inst->PRSC != prsc || inst->CTR != ctr) {
-		/* Disable PWM before configuring. */
-		inst->PWMCTL &= ~BIT(NCT_PWMCTL_PWR);
+	if (inst->PWMCTL != ctl || inst->PRSC != prsc || inst->CTR != ctr ||
+	    inst->PWMCTLEX != ctlex) {
+		/* Disable PWM and select the output type before configuring. */
+		pwm_nct_stop(inst, ctl, ctlex);
 
 		inst->PRSC = prsc;
 		inst->CTR = ctr;
