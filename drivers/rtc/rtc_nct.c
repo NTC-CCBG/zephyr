@@ -34,6 +34,12 @@ LOG_MODULE_REGISTER(rtc_nct);
 #define DELAY_COUNT 500
 #define TIMER_DELAY_COUNT 10
 
+/* Time fields written to the RTC registers by rtc_nct_set_time() */
+#define NCT_RTC_TIME_MASK                                                                          \
+	(RTC_ALARM_TIME_MASK_SECOND | RTC_ALARM_TIME_MASK_MINUTE | RTC_ALARM_TIME_MASK_HOUR |      \
+	 RTC_ALARM_TIME_MASK_MONTH | RTC_ALARM_TIME_MASK_MONTHDAY | RTC_ALARM_TIME_MASK_YEAR |     \
+	 RTC_ALARM_TIME_MASK_WEEKDAY)
+
 struct rtc_nct_config {
 	struct c2h_reg *const inst_c2h;
 	const struct nct_wui rtcwk;
@@ -74,12 +80,12 @@ static int rtc_nct_set_time(const struct device *dev, const struct rtc_time *tim
 	uint32_t real_year = timeptr->tm_year + TM_YEAR_REF;
 	uint8_t i, val;
 
-	if ((real_year < NCT_RTC_YEAR_MIN) || (real_year > NCT_RTC_YEAR_MAX)) {
-		/* RTC can't support years out of 2000 ~ 2099 */
+	if (!rtc_utils_validate_rtc_time(timeptr, NCT_RTC_TIME_MASK)) {
 		return -EINVAL;
 	}
 
-	if (timeptr->tm_wday == -1) {
+	if ((real_year < NCT_RTC_YEAR_MIN) || (real_year > NCT_RTC_YEAR_MAX)) {
+		/* RTC can't support years out of 2000 ~ 2099 */
 		return -EINVAL;
 	}
 
