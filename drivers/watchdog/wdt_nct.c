@@ -183,8 +183,9 @@ static void wdt_config_t0out_interrupt(const struct device *dev)
 	struct twd_reg *const inst = HAL_INSTANCE(dev);
 	const struct wdt_nct_config *const config = dev->config;
 
-	/* Enable t0out */
-	inst->T0CSR |= BIT(NCT_T0CSR_T0EN);
+	/* Enable t0out without clearing WDRST_STS (write-1-to-clear) */
+	inst->T0CSR = (inst->T0CSR & ~BIT(NCT_T0CSR_WDRST_STS)) |
+		      BIT(NCT_T0CSR_T0EN);
 
 	/* Initialize a miwu device input and its callback function */
 	nct_miwu_init_dev_callback(&miwu_cb, &config->t0out, wdt_t0out_isr,
