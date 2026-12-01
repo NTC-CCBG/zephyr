@@ -125,7 +125,7 @@ static int pwm_nct_set_cycles(const struct device *dev, uint32_t channel,
 	 * maximum pwm period cycles and won't exceed it.
 	 * Then prescaler = ceil (period_cycles / pwm_max_period_cycles)
 	 */
-	prescaler = DIV_ROUND_UP(period_cycles, NCT_PWM_MAX_PERIOD_CYCLES);
+	prescaler = DIV_ROUND_UP((uint64_t)period_cycles, NCT_PWM_MAX_PERIOD_CYCLES);
 	if (pulse_cycles != 0 && prescaler > NCT_PWM_MAX_PRESCALER) {
 		return -EINVAL;
 	}
