@@ -56,6 +56,14 @@ enum {
  *   cep.ep2 = bulk_in
  */
 
+/*
+ * The SoC has a single USB device controller. The register block and the
+ * endpoint RAM size are taken from instance 0 and the driver accesses the
+ * registers through the USBD macro, so only one instance is supported.
+ */
+BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) <= 1,
+	     "Only one NCT USB device controller instance is supported");
+
 #define NUM_OF_EP_MAX				(DT_INST_PROP(0, num_bidir_endpoints))
 #define USB_RAM_SIZE				(DT_INST_PROP(0, usbd_ram_size))
 #define CEP_BUF_BASE				(0)
@@ -92,11 +100,12 @@ enum {
 #define UDC_NCT_EP_RAM_MULTIPLIER		(2U)
 
 struct udc_nct_config {
-	struct usbd_reg *base;
 	const struct pinctrl_dev_config *pincfg;
 	struct udc_ep_config *ep_cfg_out;
 	struct udc_ep_config *ep_cfg_in;
 	void (*make_thread)(const struct device *dev);
+	void (*irq_config_func)(const struct device *dev);
+	unsigned int irq;
 	uint32_t num_bidir_endpoints;
 	int speed_idx;
 };
@@ -1639,7 +1648,7 @@ static int udc_nct_enable(const struct device *dev)
 
 	USBD->USBD_GINTEN = BIT(NCT_USBD_GINTEN_USBIEN) | BIT(NCT_USBD_GINTEN_CEPIEN);
 
-	irq_enable(DT_INST_IRQN(0));
+	irq_enable(config->irq);
 
 	/* Controller is ready, enable pull-up to signal presence to host. */
 	USBD->USBD_PHYCTL |= BIT(NCT_USBD_PHYCTL_DPPUEN);
@@ -1653,8 +1662,10 @@ static int udc_nct_enable(const struct device *dev)
 /* UDC disable device */
 static int udc_nct_disable(const struct device *dev)
 {
+	const struct udc_nct_config *config = dev->config;
+
 	LOG_DBG("Disable device %p", dev);
-	irq_disable(DT_INST_IRQN(0));
+	irq_disable(config->irq);
 
 	USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_PHYEN);
 	USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_DPPUEN);
@@ -1808,7 +1819,7 @@ static int udc_nct_driver_preinit(const struct device *dev)
 		}
 	}
 
-	IRQ_CONNECT(DT_INST_IRQN(0), DT_INST_IRQ(0, priority), udc_nct_isr, DEVICE_DT_INST_GET(0), 0);
+	config->irq_config_func(dev);
 
 	/*
 	 * Start bottom-half thread: process control events queued by ISR and
@@ -1872,6 +1883,12 @@ static const struct udc_api udc_nct_api = {
 		k_thread_name_set(&priv->thread_data, dev->name);                                  \
 	}                                                                                          \
                                                                                                    \
+	static void udc_nct_irq_config_func_##n(const struct device *dev)                          \
+	{                                                                                          \
+		IRQ_CONNECT(DT_INST_IRQN(n), DT_INST_IRQ(n, priority), udc_nct_isr,                \
+			    DEVICE_DT_INST_GET(n), 0);                                             \
+	}                                                                                          \
+                                                                                                   \
 	static struct udc_ep_config ep_cfg_out_##n[DT_INST_PROP(n, num_bidir_endpoints)];          \
 	static struct udc_ep_config ep_cfg_in_##n[DT_INST_PROP(n, num_bidir_endpoints)];           \
                                                                                                    \
@@ -1880,6 +1897,8 @@ static const struct udc_api udc_nct_api = {
 		.ep_cfg_in = ep_cfg_in_##n,                                                        \
 		.pincfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),                                       \
 		.make_thread = udc_nct_make_thread_##n,                                            \
+		.irq_config_func = udc_nct_irq_config_func_##n,                                    \
+		.irq = DT_INST_IRQN(n),                                                            \
 		.num_bidir_endpoints = DT_INST_PROP(n, num_bidir_endpoints),                       \
 		.speed_idx = DT_INST_ENUM_IDX_OR(n, maximum_speed, 1),                             \
 	};                                                                                         \
