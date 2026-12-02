@@ -86,6 +86,12 @@ enum {
 	#define USBD_EP_CFG_TYPE_INT			((uint32_t)0x00000004ul)
 	#define USBD_EP_CFG_TYPE_ISO			((uint32_t)0x00000006ul)
 
+/* EPRSPCTL MODE[2:1]: IN endpoint operation mode */
+#define UDC_NCT_EPRSPCTL_MODE_MASK		GENMASK(2, 1)
+#define UDC_NCT_EPRSPCTL_MODE_AUTO		0U
+#define UDC_NCT_EPRSPCTL_MODE_MANUAL		1U
+#define UDC_NCT_EPRSPCTL_MODE_FLY		2U
+
 #define USBD_SET_CEP_STATE(flag)		(USBD->USBD_CEPCTL = (flag))
 #define USBD_CEPCTL_NAKCLR				((uint32_t)0x00000000ul)
 #define USBD_CEPCTL_STALL				((uint32_t)0x00000002ul)
@@ -164,7 +170,8 @@ struct udc_nct_data {
 	volatile uint8_t ctrl_out_refill_force;
 	volatile uint16_t ctrl_out_queued;
 	volatile uint16_t ctrl_out_feed_len;
-	volatile uint32_t ram_offset;	// record usbd ram allocated
+	/* Control endpoint RAM [0..CEP_MAX_PKT_SIZE - 1] has been programmed */
+	bool cep_ram_ready;
 	volatile uint32_t ep_status;
 	volatile uint32_t req_len;
 	volatile uint32_t req_type;
@@ -368,7 +375,7 @@ static void udc_nct_reset_ep_ram_state(const struct device *dev)
 	 * Reserve CEP shared RAM [0..63]; usbd_setup_control_pipe() will program
 	 * the control endpoint buffer immediately after reset handling completes.
 	 */
-	priv->ram_offset = CEP_MAX_PKT_SIZE;
+	priv->cep_ram_ready = true;
 
 	for (int i = 0; i < config->num_bidir_endpoints; i++) {
 		priv->ep_data[i].mps = 0U;
@@ -445,7 +452,11 @@ static inline void usbd_config_ep(uint32_t ep, uint32_t ep_type, uint32_t ep_dir
 	} else if (ep_type == USBD_EP_CFG_TYPE_INT) {
 		USBD->EP[ep - 1].USBD_EPRSPCTL = (BIT(NCT_USBD_EPRSPCTL_FLUSH) | (0x01 << 1));
 	} else if (ep_type == USBD_EP_CFG_TYPE_ISO) {
-		USBD->EP[ep - 1].USBD_EPRSPCTL = (BIT(NCT_USBD_EPRSPCTL_FLUSH) | (0x10 << 1));
+		/* MODE is ignored by the controller for OUT endpoints. */
+		USBD->EP[ep - 1].USBD_EPRSPCTL =
+			BIT(NCT_USBD_EPRSPCTL_FLUSH) |
+			FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK,
+				   UDC_NCT_EPRSPCTL_MODE_FLY);
 	}
 
 	USBD->EP[ep - 1].USBD_EPCFG = (ep_type | ep_dir | ((ep) << 4));
@@ -736,6 +747,11 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 	uint8_t ep_idx = USB_EP_GET_IDX(ep);
 
 	if (!cfg->stat.enabled || cfg->stat.halted) {
+		return 0;
+	}
+
+	/* Zero bandwidth endpoints have no hardware endpoint enabled. */
+	if (!usbd_ep_is_enabled(ep_idx)) {
 		return 0;
 	}
 
@@ -2242,6 +2258,45 @@ static int udc_nct_ep_dequeue(const struct device *dev,
 	return 0;
 }
 
+/*
+ * Find the lowest free range of endpoint RAM, after the control endpoint
+ * buffer, that does not overlap the RAM used by other enabled endpoints.
+ */
+static int udc_nct_ep_ram_alloc(const struct device *dev, const uint8_t ep_idx,
+				const uint32_t size, uint32_t *const base)
+{
+	const struct udc_nct_config *config = dev->config;
+	struct udc_nct_data *priv = udc_get_private(dev);
+	uint32_t start = CEP_MAX_PKT_SIZE;
+	bool moved;
+
+	do {
+		moved = false;
+
+		for (uint8_t i = 1U; i < config->num_bidir_endpoints; i++) {
+			const struct udc_nct_ep_data *ep_data = &priv->ep_data[i];
+			uint32_t end = ep_data->ram_base + ep_data->ram_len;
+
+			if (i == ep_idx || ep_data->ram_len == 0U) {
+				continue;
+			}
+
+			if (start < end && ep_data->ram_base < start + size) {
+				start = end;
+				moved = true;
+			}
+		}
+	} while (moved && start + size <= USB_RAM_SIZE);
+
+	if (start + size > USB_RAM_SIZE) {
+		return -ENOMEM;
+	}
+
+	*base = start;
+
+	return 0;
+}
+
 /* UDC EP enable */
 static int udc_nct_ep_enable(const struct device *dev,
 			       struct udc_ep_config *const cfg)
@@ -2249,11 +2304,13 @@ static int udc_nct_ep_enable(const struct device *dev,
 	struct udc_nct_data *priv = udc_get_private(dev);
 	uint8_t ep = cfg->addr;
 	uint8_t ep_idx = USB_EP_GET_IDX(ep);
+	uint16_t mps = udc_mps_ep_size(cfg);
 	uint32_t ep_type;
 	uint32_t ep_dir;
 	bool is_in;
 	uint32_t ram_base;
 	uint32_t ram_end;
+	int err;
 
 	LOG_INF("Enable ep 0x%02x", cfg->addr);
 
@@ -2263,11 +2320,11 @@ static int udc_nct_ep_enable(const struct device *dev,
 
 	if (ep_idx == 0U) {
 		/* Reserve CEP shared RAM [0..63] for control endpoint. */
-		if (priv->ram_offset == 0) {
+		if (!priv->cep_ram_ready) {
 			usbd_set_ep_buf_addr(NCT_EP_CEP, CEP_BUF_BASE, CEP_MAX_PKT_SIZE);	
 LOG_DBG("CEP RAM range: [%u..%u] (%u bytes)", USBD->USBD_CEPBUFSTART, USBD->USBD_CEPBUFEND, 
 USBD->USBD_CEPBUFEND - USBD->USBD_CEPBUFSTART + 1);
-			priv->ram_offset = CEP_MAX_PKT_SIZE;
+			priv->cep_ram_ready = true;
 
 			USBD->USBD_GINTEN |= BIT(NCT_USBD_GINTEN_CEPIEN);			
 		}
@@ -2275,7 +2332,7 @@ USBD->USBD_CEPBUFEND - USBD->USBD_CEPBUFSTART + 1);
 		return 0;
 	}
 
-	switch (cfg->attributes) {
+	switch (cfg->attributes & USB_EP_TRANSFER_TYPE_MASK) {
 	case USB_EP_TYPE_BULK:
 		ep_type = USBD_EP_CFG_TYPE_BULK;
 		break;
@@ -2293,46 +2350,60 @@ USBD->USBD_CEPBUFEND - USBD->USBD_CEPBUFSTART + 1);
 	ep_dir = (ep & USB_EP_DIR_MASK) ? USBD_EP_CFG_DIR_IN : USBD_EP_CFG_DIR_OUT;
 	is_in = USB_EP_DIR_IS_IN(ep);
 
+	if (mps == 0U) {
+		/*
+		 * Zero bandwidth endpoint, e.g. isochronous alternate setting 0.
+		 * Do not allocate endpoint RAM and keep the hardware endpoint
+		 * disabled, only the logical endpoint state is enabled.
+		 */
+		priv->ep_data[ep_idx].mps = 0U;
+		priv->ep_data[ep_idx].in_batch_pkts = 0U;
+		priv->ep_data[ep_idx].ram_base = 0U;
+		priv->ep_data[ep_idx].ram_len = 0U;
+		priv->ep_data[ep_idx].type = ep_type;
+		LOG_INF("EP 0x%02x enabled with zero MPS", ep);
+
+		return 0;
+	}
 
 	uint32_t buf_size;	
 #if (UDC_NCT_EP_RAM_ALLOC_STRATEGY == UDC_NCT_EP_RAM_ALLOC_AVG_BY_COUNT)
 	buf_size = (USB_RAM_SIZE - CEP_MAX_PKT_SIZE) / UDC_NCT_EP_RAM_AVG_NON_CTRL_EP_COUNT;
 #else
 	if (is_in) {
-		buf_size = cfg->mps * UDC_NCT_EP_RAM_MULTIPLIER;
+		buf_size = mps * UDC_NCT_EP_RAM_MULTIPLIER;
 	} else {
-		buf_size = cfg->mps;
+		buf_size = mps;
 	}
 #endif
 
-	if (buf_size < cfg->mps) {
-		LOG_ERR("EP 0x%02x: buf_size %u < mps %u", ep, buf_size, cfg->mps);
+	if (buf_size < mps) {
+		LOG_ERR("EP 0x%02x: buf_size %u < mps %u", ep, buf_size, mps);
 		return -EINVAL;
 	}
-	
-	if (priv->ram_offset + buf_size > USB_RAM_SIZE) {
-		LOG_ERR("EP 0x%02x: buffer overflow (need %u, have %u bytes)",
-			ep, buf_size, USB_RAM_SIZE - priv->ram_offset);
-		return -ENOMEM;
+
+	err = udc_nct_ep_ram_alloc(dev, ep_idx, buf_size, &ram_base);
+	if (err != 0) {
+		LOG_ERR("EP 0x%02x: no free endpoint RAM for %u bytes", ep,
+			buf_size);
+		return err;
 	}
 
-	ram_base = priv->ram_offset;
 	ram_end = ram_base + buf_size - 1U;
 
 	usbd_set_ep_buf_addr(ep_idx, ram_base, buf_size);
-	usbd_set_ep_max_payload(ep_idx, cfg->mps);
+	usbd_set_ep_max_payload(ep_idx, mps);
 	usbd_config_ep(ep_idx, ep_type, ep_dir);
 	USBD->EP[ep_idx - 1].USBD_EPCFG |= BIT(NCT_USBD_EPCFG_EPEN);
 
-	priv->ep_data[ep_idx].mps = cfg->mps;
+	priv->ep_data[ep_idx].mps = mps;
 	priv->ep_data[ep_idx].in_batch_pkts = 0U;
 	priv->ep_data[ep_idx].ram_base = ram_base;
 	priv->ep_data[ep_idx].ram_len = buf_size;
 	priv->ep_data[ep_idx].type = ep_type;
-	priv->ram_offset += buf_size;
 
 	LOG_INF("EP 0x%02x RAM range: [%u..%u] (%u bytes, mps=%u)",
-		ep, ram_base, ram_end, buf_size, cfg->mps);
+		ep, ram_base, ram_end, buf_size, mps);
 
 	USBD->USBD_GINTEN |= (BIT(ep_idx) << 1);
 	(void)udc_nct_kick_ep_sync(dev, cfg);
@@ -2365,6 +2436,11 @@ static int udc_nct_ep_disable(const struct device *dev,
 	USBD->EP[ep_idx - 1].USBD_EPINTSTS = 0x1FFF;
 	USBD->EP[ep_idx - 1].USBD_EPINTEN = 0;
 	USBD->EP[ep_idx - 1].USBD_EPCFG &= ~BIT(NCT_USBD_EPCFG_EPEN);
+
+	/* Release the endpoint RAM range for reuse */
+	priv->ep_data[ep_idx].mps = 0U;
+	priv->ep_data[ep_idx].ram_base = 0U;
+	priv->ep_data[ep_idx].ram_len = 0U;
 
 	return 0;
 }
@@ -2547,7 +2623,7 @@ static int udc_nct_driver_preinit(const struct device *dev)
 	}
 
 	priv->dev = dev;
-	priv->ram_offset = 0;
+	priv->cep_ram_ready = false;
 
 	k_msgq_init(&priv->ctrl_evt_msgq, priv->ctrl_evt_msgq_buffer, 
 		sizeof(struct udc_nct_ctrl_evt), NCT_CTRL_EVT_Q_LEN);
@@ -2559,12 +2635,15 @@ static int udc_nct_driver_preinit(const struct device *dev)
 	data->caps.addr_before_status = false;
 	data->caps.mps0 = UDC_MPS0_64;	// control pipe max packet size
 	
-	// FS: mps = 64 / 32 /16 / 8
-	// HS: mps = 512
-	uint16_t mps = 64;
+	/*
+	 * Non-control endpoints support a maximum packet size up to 1024
+	 * bytes (EPMPS[10:0]); report the USB specification limit per speed.
+	 */
+	uint16_t mps = 1023;
+
 	if (config->speed_idx == 2) {
 		data->caps.hs = true;
-		mps = 512;
+		mps = 1024;
 	}
 
 	// Init OUT endpoint configurations and register with UDC core
