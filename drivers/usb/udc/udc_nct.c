@@ -12,7 +12,6 @@
 #include "udc_common.h"
 
 #include <string.h>
-#include <stdio.h>
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/usb/udc.h>
@@ -136,64 +135,35 @@ enum udc_nct_ctrl_evt_type {
 	CTRL_EVT_TXPK,
 	CTRL_EVT_STSDONE,
 	CTRL_EVT_RESET,
+	CTRL_EVT_XFER,
 };
 
 struct udc_nct_ctrl_evt {
 	uint8_t type;
-	uint8_t was_status_out;
-	uint16_t rx_len;
-	uint16_t tx_len;	/* TXPK: bytes transmitted in this packet */
-	uint32_t evt_seq;
-	uint32_t setup_seq;
-	struct net_buf *buf;
+	/* XFER: control endpoint address with enqueued buffer */
+	uint8_t ep;
+	/* SETUP: received SETUP data */
+	uint8_t setup[sizeof(struct usb_setup_packet)];
 };
 
 #define NCT_CTRL_EVT_Q_LEN			(16U)
 
-enum nct_ctrl_pipe_stage {
-	NCT_CTRL_STAGE_SETUP = 0,
-	NCT_CTRL_STAGE_DATA_OUT,
-	NCT_CTRL_STAGE_DATA_IN,
-	NCT_CTRL_STAGE_STATUS_OUT,
-	NCT_CTRL_STAGE_STATUS_IN,
-	NCT_CTRL_STAGE_NO_DATA,
-	NCT_CTRL_STAGE_ERROR,
-};
-
 struct udc_nct_data {
 	struct k_thread thread_data;
-	uint8_t ctrl_stage;
-	struct k_work ctrl_status_out_work;
 	struct k_msgq ctrl_evt_msgq;
-	const struct device *dev;
 	char ctrl_evt_msgq_buffer[NCT_CTRL_EVT_Q_LEN * sizeof(struct udc_nct_ctrl_evt)];
-	struct net_buf *ctrl_out_active;
-	uint8_t setup[8];
-	volatile uint8_t ctrl_out_refill_force;
-	volatile uint16_t ctrl_out_queued;
-	volatile uint16_t ctrl_out_feed_len;
+	/* Number of SETUP events not yet processed by the driver thread */
+	atomic_t setup_cnt;
+	/* Remaining length of the control write Data OUT stage */
+	uint16_t ctrl_out_rem;
+	/* Status stage is on control OUT (true) or control IN (false) */
+	bool status_out;
 	/* Control endpoint RAM [0..CEP_MAX_PKT_SIZE - 1] has been programmed */
 	bool cep_ram_ready;
-	volatile uint32_t ep_status;
-	volatile uint32_t req_len;
-	volatile uint32_t req_type;
-	volatile uint32_t new_addr;
-	volatile uint8_t ctrl_reset_pending;
-	uint32_t dbg_evt_seq;
-	uint32_t dbg_setup_seq;
-	uint32_t dbg_flow_seq;
-	uint32_t dbg_kickep_seq;
-	uint32_t dbg_kickep_last_log_ms;
-	uint32_t dbg_state_seq;
-	uint32_t dbg_state_last_sig;
-	uint32_t dbg_last_stage;
-	uint32_t dbg_last_cepe;
-	uint32_t dbg_last_ceps;
 	uint8_t in_batch_buf[EP_MAX_PKT_SIZE];
 	struct udc_nct_ep_data ep_data[NUM_OF_EP_MAX];
 	struct k_spinlock dma_lock;
 	struct k_spinlock state_lock;
-	struct k_spinlock work_lock;
 };
 
 static struct udc_ep_config *nct_ep_cfg(const struct device *dev, uint8_t ep)
@@ -255,127 +225,14 @@ static bool nct_ep_is_busy(const struct device *dev, uint8_t ep)
 	return ep_cfg != NULL && udc_ep_is_busy(ep_cfg);
 }
 
-static bool nct_ctrl_stage_is(const struct device *dev, uint8_t stage)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-
-	return priv->ctrl_stage == stage;
-}
-
-static bool nct_data_stage_to_host(const struct net_buf *buf)
-{
-	struct usb_setup_packet *setup = (void *)buf->data;
-
-	return USB_REQTYPE_GET_DIR(setup->bmRequestType);
-}
-
-static uint16_t nct_data_stage_length(const struct net_buf *buf)
-{
-	struct usb_setup_packet *setup = (void *)buf->data;
-
-	return sys_le16_to_cpu(setup->wLength);
-}
-
-static uint16_t nct_setup_wlength(const uint8_t setup[8])
-{
-	struct usb_setup_packet *pkt = (struct usb_setup_packet *)setup;
-
-	return sys_le16_to_cpu(pkt->wLength);
-}
-
-static void nct_ctrl_update_stage(const struct device *dev, struct net_buf *buf)
-{
-	struct udc_buf_info *bi = udc_get_buf_info(buf);
-	struct udc_nct_data *priv = udc_get_private(dev);
-	uint8_t next_stage = NCT_CTRL_STAGE_ERROR;
-
-	if (bi->setup && bi->ep == USB_CONTROL_EP_OUT) {
-		uint16_t length = nct_data_stage_length(buf);
-
-		if (length == 0U) {
-			next_stage = NCT_CTRL_STAGE_NO_DATA;
-		} else if (nct_data_stage_to_host(buf)) {
-			next_stage = NCT_CTRL_STAGE_DATA_IN;
-		} else {
-			next_stage = NCT_CTRL_STAGE_DATA_OUT;
-		}
-	} else if (bi->ep == USB_CONTROL_EP_OUT) {
-		if (priv->ctrl_stage == NCT_CTRL_STAGE_DATA_OUT) {
-			next_stage = NCT_CTRL_STAGE_STATUS_IN;
-		} else if (priv->ctrl_stage == NCT_CTRL_STAGE_STATUS_OUT && buf->len == 0U) {
-			next_stage = NCT_CTRL_STAGE_SETUP;
-		}
-	} else if (priv->ctrl_stage == NCT_CTRL_STAGE_STATUS_IN ||
-		   priv->ctrl_stage == NCT_CTRL_STAGE_NO_DATA) {
-		next_stage = NCT_CTRL_STAGE_SETUP;
-	} else if (priv->ctrl_stage == NCT_CTRL_STAGE_DATA_IN) {
-		next_stage = NCT_CTRL_STAGE_STATUS_OUT;
-	}
-
-	priv->ctrl_stage = next_stage;
-}
-
-static int nct_ctrl_submit_status(const struct device *dev, struct net_buf *buf)
-{
-	struct udc_buf_info *bi = udc_get_buf_info(buf);
-
-	bi->status = true;
-	return udc_submit_ep_event(dev, buf, 0);
-}
-
-static int nct_ctrl_submit_s_status(const struct device *dev)
-{
-	struct net_buf *buf = udc_ctrl_status_alloc(dev, USB_CONTROL_EP_IN);
-
-	return buf == NULL ? -ENOMEM : 0;
-}
-
-static int nct_ctrl_submit_s_in_status(const struct device *dev)
-{
-	struct udc_data *data = dev->data;
-	struct net_buf *buf;
-
-	if (!nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_IN)) {
-		return -ENOTSUP;
-	}
-
-	buf = udc_ctrl_data_alloc(dev, USB_CONTROL_EP_IN, nct_setup_wlength(data->setup));
-	return buf == NULL ? -ENOMEM : 0;
-}
-
-static int nct_ctrl_submit_s_out_status(const struct device *dev, struct net_buf *dout)
-{
-	struct udc_buf_info *bi = udc_get_buf_info(dout);
-	struct net_buf *buf;
-
-	bi->data = true;
-	buf = udc_ctrl_status_alloc(dev, USB_CONTROL_EP_IN);
-	if (buf == NULL) {
-		return udc_submit_ep_event(dev, dout, -ENOMEM);
-	}
-
-	return udc_submit_ep_event(dev, dout, 0);
-}
-
-static void nct_ep_buf_set_setup(struct net_buf *buf)
-{
-	struct udc_buf_info *bi = udc_get_buf_info(buf);
-
-	bi->setup = 1;
-}
-
-
-
-
-
 static void udc_nct_reset_ep_ram_state(const struct device *dev)
 {
 	const struct udc_nct_config *config = dev->config;
 	struct udc_nct_data *priv = udc_get_private(dev);
 
 	/*
-	 * Reserve CEP shared RAM [0..63]; usbd_setup_control_pipe() will program
-	 * the control endpoint buffer immediately after reset handling completes.
+	 * CEP shared RAM [0..63] stays reserved for the control endpoint, it
+	 * is programmed once when the control endpoint is enabled.
 	 */
 	priv->cep_ram_ready = true;
 
@@ -387,26 +244,6 @@ static void udc_nct_reset_ep_ram_state(const struct device *dev)
 		priv->ep_data[i].type = 0U;
 	}
 }
-
-static const char *udc_nct_evt_name(uint8_t type)
-{
-	switch (type) {
-	case CTRL_EVT_SETUP:
-		return "SETUP";
-	case CTRL_EVT_RXPK:
-		return "RXPK";
-	case CTRL_EVT_TXPK:
-		return "TXPK";
-	case CTRL_EVT_STSDONE:
-		return "STSDONE";
-	case CTRL_EVT_RESET:
-		return "RESET";
-	default:
-		return "UNKNOWN";
-	}
-}
-
-#define SETUP_PKT_SIZE sizeof(struct usb_setup_packet)
 
 static inline const struct device *nct_udc_device_get(void)
 {
@@ -432,8 +269,6 @@ static inline void usbd_set_ep_buf_addr(uint32_t ep, uint32_t base, uint32_t len
 	if (ep == NCT_EP_CEP) {
 		USBD->USBD_CEPBUFSTART = base;
 		USBD->USBD_CEPBUFEND = 63; /* base + len - 1ul; */
-LOG_DBG("CEP RAM range: [%u..%u] (%u bytes)", USBD->USBD_CEPBUFSTART, USBD->USBD_CEPBUFEND, 
-		USBD->USBD_CEPBUFEND - USBD->USBD_CEPBUFSTART + 1);		
 	} else {
 		USBD->EP[ep - 1].USBD_EPBUFSTART = base;
 		USBD->EP[ep - 1].USBD_EPBUFEND = base + len - 1ul;
@@ -700,29 +535,10 @@ static inline void usbd_clear_all_ep_intsts(void)
 
 static inline void usbd_setup_control_pipe(void)
 {
-	USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_SETUPPKIEN);
-}
-
-static int usbd_ctrl_feed_dout(const struct device *dev, const size_t length);
-static struct net_buf *udc_nct_ctrl_alloc_active_dout(const struct device *dev,
-						      size_t length);
-static void udc_nct_ctrl_drop_active_dout(const struct device *dev, const char *tag);
-static size_t udc_nct_buf_total_len(const struct net_buf *buf);
-static void udc_nct_log_ctrl_buf_meta(const char *tag, const struct net_buf *buf);
-static void udc_nct_log_ep0_out_head(const struct device *dev, const char *tag);
-
-static int udc_nct_rearm_setup_stage(const struct device *dev, const char *tag)
-{
-	int err;
-
-	/* Return CEP to its idle state for the next SETUP transaction. */
-	usbd_setup_control_pipe();
-	err = usbd_ctrl_feed_dout(dev, SETUP_PKT_SIZE);
-	if (err == -ENOMEM) {
-		LOG_ERR("CTL[%s] setup refill failed: %d", tag, err);
-	}
-
-	return err;
+	/* RXPKIEN is enabled only while a Data OUT buffer is enqueued */
+	USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_SETUPPKIEN) |
+			      BIT(NCT_USBD_CEPINTEN_TXPKIEN) |
+			      BIT(NCT_USBD_CEPINTEN_STSDONEIEN);
 }
 
 static void udc_nct_resume_pending_out(const struct device *dev, uint8_t ep_addr)
@@ -830,6 +646,11 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 	uint8_t ep = cfg->addr;
 	uint8_t ep_idx = USB_EP_GET_IDX(ep);
 
+	/* Control endpoint is handled by the control transfer events. */
+	if (ep_idx == 0U) {
+		return 0;
+	}
+
 	if (!cfg->stat.enabled || cfg->stat.halted) {
 		return 0;
 	}
@@ -859,78 +680,8 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 		return 0;
 	}
 
-	if (ep_idx == 0U && USB_EP_DIR_IS_OUT(ep)) {
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_OUT)) {
-			buf = nct_buf_peek(dev, ep);
-			if (buf == NULL) {
-				return 0;
-			}
-
-			LOG_DBG("CEP RX arm (status OUT wait) ceps=0x%08x cepe=0x%08x q=%u setup#%u",
-				(uint32_t)USBD->USBD_CEPINTSTS, (uint32_t)USBD->USBD_CEPINTEN,
-				(uint32_t)priv->ctrl_out_queued, (uint32_t)priv->dbg_setup_seq);
-
-			USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_STSDONEIEN);
-
-			/*
-			 * For the Control Read transaction,
-			 * we must set NAKCLR here to let NCT6694D ack the STATUS OUT sent by host.
-			 */
-			USBD_SET_CEP_STATE(USBD_CEPCTL_NAKCLR);
-			nct_ep_set_busy(dev, ep, true);
-			return 0;
-		}
-
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT)) {
-			if (priv->ctrl_out_active == NULL) {
-				LOG_DBG("CEP RX arm (data OUT wait) skipped: no active OUT buf");
-				return 0;
-			}
-
-			LOG_DBG("CEP RX arm (data OUT wait) cepctl=0x%08x", USBD->USBD_CEPCTL);
-			USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_RXPKIEN);
-			nct_ep_set_busy(dev, ep, true);
-			return 0;
-		}
-	}
-
 	buf = nct_buf_peek(dev, ep);
 	if (buf == NULL) {
-		return 0;
-	}
-
-	if (ep_idx == 0U) {
-		if (USB_EP_DIR_IS_OUT(ep)) {
-			return 0;
-		}
-
-		LOG_DBG("CEP TX write len=%u", buf->len);
-
-		if (buf->len == 0U) {
-			USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_STSDONEIEN);			
-			USBD_SET_CEP_STATE(USBD_CEPCTL_ZEROLEN);
-			nct_ep_set_busy(dev, ep, true);
-			return 0;
-		}
-
-		/*
-		 * Control endpoint DATA_IN: limit each write to CEP_MAX_PKT_SIZE (64 bytes).
-		 * Hardware FIFO cannot hold more than one packet. If data > 64 bytes,
-		 * we transmit in multiple packets: write <= 64, wait TXPK, then continue.
-		 */
-		uint32_t xfer_len = MIN(buf->len, CEP_MAX_PKT_SIZE);
-		for (uint32_t i = 0U; i < xfer_len; i++) {
-			M8(&USBD->USBD_CEPDAT_BYTE) = buf->data[i];
-		}
-
-		/*
-		 * Arm TXPK interrupt before starting transfer to avoid losing a fast
-		 * TX completion event during mask/flag update.
-		 */
-		USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_TXPKIEN);
-
-		nct_ep_set_busy(dev, ep, true);
-		USBD->USBD_CEPTXCNT = xfer_len;
 		return 0;
 	}
 
@@ -1053,885 +804,319 @@ static int udc_nct_kick_ep_sync(const struct device *dev, struct udc_ep_config *
 	return err;
 }
 
-static int usbd_ctrl_feed_dout(const struct device *dev, const size_t length)
+static int udc_nct_ctrl_post(const struct device *dev, const struct udc_nct_ctrl_evt *evt)
 {
 	struct udc_nct_data *priv = udc_get_private(dev);
-	struct udc_ep_config *cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_OUT);
-	struct net_buf *buf;
-	k_spinlock_key_t state_key;
-
-	if (k_is_in_isr()) {
-		LOG_ERR("usbd_ctrl_feed_dout in ISR, len=%u (defer required)", (uint32_t)length);
-		return -EWOULDBLOCK;
-	}
-
-	if (cfg == NULL) {
-		LOG_ERR("control OUT endpoint config missing");
-		return -ENODEV;
-	}
-
-	buf = udc_ctrl_data_alloc(dev, USB_CONTROL_EP_OUT, length);
-	if (buf == NULL) {
-		return -ENOMEM;
-	}
-
-	udc_buf_put(cfg, buf);
-	state_key = k_spin_lock(&priv->state_lock);
-	priv->ctrl_out_queued++;
-	k_spin_unlock(&priv->state_lock, state_key);
-	LOG_DBG("CTL feed_dout len=%u queued=%u", (uint32_t)length,
-		(uint32_t)priv->ctrl_out_queued);
-udc_nct_log_ctrl_buf_meta("CTL feed_dout new", buf);
-udc_nct_log_ep0_out_head(dev, "feed_dout head");
-
-	return 0;
-}
-
-static struct net_buf *udc_nct_ctrl_alloc_active_dout(const struct device *dev,
-						      size_t length)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-	struct net_buf *buf;
-	struct net_buf *stale = NULL;
-	k_spinlock_key_t state_key;
-
-	if (k_is_in_isr()) {
-		LOG_ERR("active_dout alloc in ISR, len=%u", (uint32_t)length);
-		return NULL;
-	}
-
-	buf = udc_ctrl_data_alloc(dev, USB_CONTROL_EP_OUT, length);
-	if (buf == NULL) {
-		return NULL;
-	}
-
-	/* Swap the active OUT buffer pointer atomically w.r.t. the ISR reader. */
-	state_key = k_spin_lock(&priv->state_lock);
-	stale = priv->ctrl_out_active;
-	priv->ctrl_out_active = buf;
-	k_spin_unlock(&priv->state_lock, state_key);
-
-	if (stale != NULL) {
-		LOG_WRN("CTL drop stale active OUT before alloc");
-		net_buf_unref(stale);
-	}
-
-	LOG_DBG("CTL active_dout len=%u", (uint32_t)length);
-udc_nct_log_ctrl_buf_meta("CTL active_dout buf", buf);
-
-	return buf;
-}
-
-static void udc_nct_ctrl_drop_active_dout(const struct device *dev, const char *tag)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-	struct net_buf *stale;
-	k_spinlock_key_t state_key;
-
-	state_key = k_spin_lock(&priv->state_lock);
-	stale = priv->ctrl_out_active;
-	priv->ctrl_out_active = NULL;
-	k_spin_unlock(&priv->state_lock, state_key);
-
-	if (stale == NULL) {
-		return;
-	}
-
-	LOG_DBG("CTL[%s] drop active OUT buf=%p", tag, stale);
-	net_buf_unref(stale);
-}
-
-static void udc_nct_ctrl_out_buf_popped_locked(const struct device *dev)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-
-	if (priv->ctrl_out_queued > 0U) {
-		priv->ctrl_out_queued--;
-	}
-}
-
-static void udc_nct_ctrl_out_buf_popped(const struct device *dev)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-	k_spinlock_key_t state_key;
-
-	state_key = k_spin_lock(&priv->state_lock);
-	udc_nct_ctrl_out_buf_popped_locked(dev);
-	k_spin_unlock(&priv->state_lock, state_key);
-}
-
-static size_t udc_nct_buf_total_len(const struct net_buf *buf)
-{
-	size_t total = 0U;
-
-	for (const struct net_buf *frag = buf; frag != NULL; frag = frag->frags) {
-		total += frag->len;
-	}
-
-	return total;
-}
-
-static void udc_nct_log_ctrl_buf_meta(const char *tag, const struct net_buf *buf)
-{
-	const struct udc_buf_info *bi;
-
-	if (buf == NULL) {
-		LOG_DBG("%s buf=NULL", tag);
-		return;
-	}
-
-	bi = udc_get_buf_info((struct net_buf *)buf);
-	LOG_DBG("%s buf=%p frags=%p len=%u total=%u ep=0x%02x s=%u d=%u st=%u",
-		tag, buf, buf->frags,
-		(unsigned int)buf->len,
-		(unsigned int)udc_nct_buf_total_len(buf),
-		(unsigned int)bi->ep,
-		(unsigned int)bi->setup,
-		(unsigned int)bi->data,
-		(unsigned int)bi->status);
-}
-
-static void udc_nct_log_ep0_out_head(const struct device *dev, const char *tag)
-{
-	struct net_buf *head = nct_buf_peek(dev, USB_CONTROL_EP_OUT);
-
-	if (head == NULL) {
-		LOG_DBG("CTL[%s] ep0out head=NULL", tag);
-		return;
-	}
-
-udc_nct_log_ctrl_buf_meta(tag, head);
-}
-
-static void udc_nct_log_ctrl_out_buf(const char *tag, const struct net_buf *buf)
-{
-	char label[48];
-	uint32_t frag_idx = 0U;
-
-	for (const struct net_buf *frag = buf; frag != NULL; frag = frag->frags) {
-		snprintf(label, sizeof(label), "%s frag%u len=%u", tag,
-			(unsigned int)frag_idx,
-			(unsigned int)frag->len);
-		LOG_HEXDUMP_DBG(frag->data, frag->len, label);
-		frag_idx++;
-	}
-}
-
-static uint32_t udc_nct_read_cep_into_buf(struct net_buf *buf, uint32_t len)
-{
-	uint8_t raw_pkt[CEP_MAX_PKT_SIZE];
-	struct net_buf *frag = buf;
-	uint32_t raw_len = MIN(len, (uint32_t)sizeof(raw_pkt));
-	uint32_t copied = 0U;
-	uint32_t raw_idx;
-
-	for (raw_idx = 0U; raw_idx < raw_len; raw_idx++) {
-		raw_pkt[raw_idx] = (uint8_t)USBD->USBD_CEPDAT_BYTE;
-	}
-
-	while (raw_idx < len) {
-		(void)USBD->USBD_CEPDAT_BYTE;
-		raw_idx++;
-	}
-
-	LOG_HEXDUMP_DBG(raw_pkt, raw_len, "CEP RX raw");
-
-	while (frag != NULL && copied < raw_len) {
-		while (net_buf_tailroom(frag) > 0U && copied < len) {
-			net_buf_add_u8(frag, raw_pkt[copied]);
-			copied++;
-		}
-
-		frag = frag->frags;
-	}
-
-	while (copied < raw_len) {
-		copied++;
-	}
-
-	return copied;
-}
-
-static void udc_nct_ep_purge_queued(const struct device *dev, uint8_t ep_addr)
-{
-	struct net_buf *buf;
-
-	buf = nct_buf_get_all(dev, ep_addr);
-	if (buf != NULL) {
-		nct_ep_set_busy(dev, ep_addr, false);
-		(void)udc_submit_ep_event(dev, buf, -ECONNABORTED);
-	}
-}
-
-static void udc_nct_schedule_ctrl_out_feed(const struct device *dev,
-					   const size_t length,
-					   const char *reason)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-	k_spinlock_key_t key = k_spin_lock(&priv->work_lock);
-
-	priv->ctrl_out_feed_len = (uint16_t)length;
-	k_spin_unlock(&priv->work_lock, key);
-	(void)k_work_submit(&priv->ctrl_status_out_work);
-	LOG_DBG("CTL[%s] defer control OUT feed len=%u", reason, (uint32_t)length);
-}
-
-static void udc_nct_schedule_ctrl_out_refill_force(const struct device *dev,
-						    const size_t length,
-						    const char *reason)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-	k_spinlock_key_t key = k_spin_lock(&priv->work_lock);
-
-	priv->ctrl_out_refill_force = 1U;
-	k_spin_unlock(&priv->work_lock, key);
-	udc_nct_schedule_ctrl_out_feed(dev, length, reason);
-}
-
-static void udc_nct_ctrl_status_out_work_handler(struct k_work *work)
-{
-	struct udc_nct_data *priv = CONTAINER_OF(work, struct udc_nct_data, ctrl_status_out_work);
-	const struct device *dev = priv->dev;
-	struct udc_data *data = dev->data;
-	k_spinlock_key_t key = k_spin_lock(&priv->work_lock);
-	bool force_refill = (priv->ctrl_out_refill_force != 0U);
 	int err;
-	size_t length = priv->ctrl_out_feed_len;
-	priv->ctrl_out_refill_force = 0U;
-	k_spin_unlock(&priv->work_lock, key);
 
-	if (!udc_is_enabled(dev)) {
-		return;
-	}
-
-	/*
-	 * Drop stale work items that may run after bus reset/stage change.
-	 * Only arm control OUT when controller can receive setup/data/status OUT.
-	 */
-	if (!force_refill &&
-	    !nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_OUT) &&
-	    !nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT) &&
-	    priv->ctrl_stage != NCT_CTRL_STAGE_SETUP) {
-		LOG_DBG("skip deferred status OUT feed (stage changed)");
-		return;
-	}
-
-	/*
-	 * Use setup-sized buffer if caller did not specify a length.
-	 */
-	if (length == 0U) {
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT) && data->setup != NULL) {
-			length = nct_setup_wlength(data->setup);
-		}
-
-		if (length == 0U) {
-			length = SETUP_PKT_SIZE;
-		}
-	}
-
-	err = usbd_ctrl_feed_dout(dev, length);
+	err = k_msgq_put(&priv->ctrl_evt_msgq, evt, K_NO_WAIT);
 	if (err != 0) {
-		LOG_ERR("feed control OUT failed: %d (len=%u)", err, (uint32_t)length);
-	} else {
-		LOG_DBG("feed control OUT done: len=%u queued=%u force=%u",
-			(uint32_t)length,
-			(uint32_t)priv->ctrl_out_queued,
-			(uint32_t)force_refill);
-	}
-}
-
-static int udc_nct_handle_ctrl_in_done(const struct device *dev,
-				       struct net_buf *buf,
-				       const struct udc_nct_ctrl_evt *evt)
-{
-	struct udc_nct_data *priv = udc_get_private(dev);
-	int err = 0;
-
-	if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_IN) || nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_NO_DATA)) {
-		/* Status stage completed, notify upper layer. */
-		err = nct_ctrl_submit_status(dev, buf);
-	}
-
-	/*
-	 * DATA_IN stage: Check if more data is pending.
-	 * Pull the bytes that were just transmitted, then check remaining.
-	 * If buf still has data, write next packet and re-arm TXPK (do not transition stage).
-	 * Only transition to STATUS_OUT when all data has been sent.
-	 */
-	if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_IN)) {
-		uint16_t tx_len = evt ? evt->tx_len : 0U;
-
-		net_buf_pull(buf, tx_len);
-
-		if (buf->len > 0U) {
-			/*
-			 * More data pending: transmit next packet without changing stage.
-			 * This continues the DATA_IN stage until all data is sent.
-			 *
-			 * The ISR popped this buffer from the IN queue via nct_buf_get().
-			 * Put it back so the next TXPK ISR can find it and pass it to the
-			 * thread for continued multi-packet processing.
-			 */
-			uint32_t xfer_len = MIN(buf->len, CEP_MAX_PKT_SIZE);
-			k_spinlock_key_t state_key;
-
-			LOG_DBG("CTL DATA_IN multi-packet: sent=%u remaining=%u next_xfer=%u",
-				(uint32_t)tx_len, buf->len, xfer_len);
-
-			struct udc_ep_config *in_cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_IN);
-
-			/* Serialize CEP register/state access against the CEP ISR. */
-			state_key = k_spin_lock(&priv->state_lock);
-			for (uint32_t i = 0U; i < xfer_len; i++) {
-				M8(&USBD->USBD_CEPDAT_BYTE) = buf->data[i];
-			}
-			udc_buf_put(in_cfg, buf);
-			nct_ep_set_busy(dev, USB_CONTROL_EP_IN, true);
-			USBD->USBD_CEPTXCNT = xfer_len;
-			k_spin_unlock(&priv->state_lock, state_key);
-			return 0;
-		}
-
-		if (udc_ep_buf_has_zlp(buf)) {
-			struct udc_ep_config *in_cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_IN);
-			int kick_err;
-
-			/*
-			 * device_next may request a terminating ZLP when the response is
-			 * shorter than wLength but ends exactly on the EP0 max-packet boundary.
-			 * Keep DATA_IN stage active, send the ZLP, then advance to STATUS_OUT
-			 * when STSDONE reports completion of this zero-length IN packet.
-			 */
-			udc_ep_buf_clear_zlp(buf);
-			udc_buf_put(in_cfg, buf);
-
-			kick_err = udc_nct_kick_ep_sync(dev, in_cfg);
-			return kick_err;
-		}
-
-		/* All DATA_IN sent, now advance to STATUS_OUT */
-		nct_ctrl_update_stage(dev, buf);
-	} else {
-		/* Advance to next control stage (for STATUS_IN, NO_DATA). */
-		nct_ctrl_update_stage(dev, buf);
-	}
-
-	if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_OUT)) {
-
-		/*
-		 * DATA IN stage finished, all packets sent. Release IN buffer and
-		 * arm control OUT for zero-length status packet from host.
-		 */
-		net_buf_unref(buf);
-
-		/*
-		 * While waiting for STATUS OUT completion, do not accept a new SETUP.
-		 * This keeps the current control transfer deterministic and prevents
-		 * back-to-back SETUP preemption before status is fully completed.
-		 */
-		LOG_DBG("CTL[tx-status-out] armed ceps=0x%08x cepe=0x%08x q=%u setup#%u",
-			(uint32_t)USBD->USBD_CEPINTSTS,
-			(uint32_t)USBD->USBD_CEPINTEN,
-			(uint32_t)((struct udc_nct_data *)udc_get_private(dev))->ctrl_out_queued,
-			(uint32_t)((struct udc_nct_data *)udc_get_private(dev))->dbg_setup_seq);
-
-		err = usbd_ctrl_feed_dout(dev, SETUP_PKT_SIZE);
-		if (err != 0) {
-			LOG_ERR("CTL[tx-status-out] feed failed: %d", err);
-		}
-
-		return 0;
+		LOG_ERR("Control event %u dropped, queue full", evt->type);
 	}
 
 	return err;
 }
 
-static void udc_nct_ctrl_enqueue_evt(const struct device *dev,
-					     const struct udc_nct_ctrl_evt *evt)
+/*
+ * Write the next control Data IN packet to the CEP buffer. The control
+ * endpoint operates like manual validation mode, the packet is sent after
+ * USBD_CEPTXCNT is written, writing 0 sends a zero length packet.
+ */
+static void udc_nct_ctrl_xfer_in(const struct device *dev)
 {
-	struct udc_nct_data *priv = udc_get_private(dev);
-	struct udc_nct_ctrl_evt msg = *evt;
+	struct udc_ep_config *cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_IN);
+	struct net_buf *buf;
+	uint32_t len;
 
-	msg.evt_seq = ++priv->dbg_evt_seq;
-	if (msg.setup_seq == 0U) {
-		msg.setup_seq = priv->dbg_setup_seq;
-	}
-
-	/*
-	 * Once reset is observed, allow only RESET event to pass.
-	 * Drop stale control events from the pre-reset timeline.
-	 */
-	if (priv->ctrl_reset_pending != 0U && msg.type != CTRL_EVT_RESET) {
-		LOG_DBG("drop ctrl evt during reset-pending #%u %s",
-			(uint32_t)msg.evt_seq, udc_nct_evt_name(msg.type));
-
-		if (msg.buf != NULL) {
-			net_buf_unref(msg.buf);
-		}
-
+	if (udc_ep_is_busy(cfg)) {
 		return;
 	}
 
-	if (k_msgq_put(&priv->ctrl_evt_msgq, &msg, K_NO_WAIT) != 0) {
-		LOG_ERR("drop ctrl evt #%u %s (queue full)",
-			(uint32_t)msg.evt_seq, udc_nct_evt_name(msg.type));
+	buf = udc_buf_peek(cfg);
+	if (buf == NULL || !udc_get_buf_info(buf)->data) {
+		return;
+	}
 
-		if (msg.buf != NULL) {
-			net_buf_unref(msg.buf);
+	len = MIN(buf->len, CEP_MAX_PKT_SIZE);
+	if (len == 0U) {
+		/* Initially empty buffer or ZLP, send exactly once */
+		udc_ep_buf_clear_zlp(buf);
+	}
+
+	for (uint32_t i = 0U; i < len; i++) {
+		M8(&USBD->USBD_CEPDAT_BYTE) = buf->data[i];
+	}
+
+	net_buf_pull(buf, len);
+	udc_ep_set_busy(cfg, true);
+	USBD->USBD_CEPTXCNT = len;
+}
+
+/* Handle control endpoint buffer enqueued by the USB stack */
+static void udc_nct_ctrl_xfer(const struct device *dev, const uint8_t ep)
+{
+	struct udc_nct_data *priv = udc_get_private(dev);
+	struct udc_ep_config *cfg = udc_get_ep_cfg(dev, ep);
+	struct udc_buf_info *bi;
+	struct net_buf *buf;
+	unsigned int key;
+
+	/* Serialize against SETUP reception in the CEP ISR */
+	key = irq_lock();
+
+	/*
+	 * A newer SETUP is waiting for the thread, the queued Data or Status
+	 * stage buffers are obsolete and udc_setup_received() cancels them.
+	 */
+	if (atomic_get(&priv->setup_cnt) != 0) {
+		goto out;
+	}
+
+	buf = udc_buf_peek(cfg);
+	if (buf == NULL) {
+		goto out;
+	}
+
+	bi = udc_get_buf_info(buf);
+	if (bi->setup) {
+		goto out;
+	}
+
+	if (bi->status) {
+		/*
+		 * The controller NAKs the Status stage until NAKCLR is cleared,
+		 * STSDONEIF reports completion of the Status stage.
+		 */
+		priv->status_out = USB_EP_DIR_IS_OUT(ep);
+		USBD_SET_CEP_STATE(USBD_CEPCTL_NAKCLR);
+		goto out;
+	}
+
+	if (USB_EP_DIR_IS_OUT(ep)) {
+		/* Data OUT packet is reported by RXPKIF */
+		USBD->USBD_CEPINTEN |= BIT(NCT_USBD_CEPINTEN_RXPKIEN);
+	} else {
+		udc_nct_ctrl_xfer_in(dev);
+	}
+
+out:
+	irq_unlock(key);
+}
+
+static void udc_nct_ctrl_handle_setup(const struct device *dev,
+				      const struct udc_nct_ctrl_evt *evt)
+{
+	struct udc_nct_data *priv = udc_get_private(dev);
+	const struct usb_setup_packet *setup = (const void *)evt->setup;
+
+	/* Only the last received SETUP data is relevant */
+	if (atomic_dec(&priv->setup_cnt) != 1) {
+		return;
+	}
+
+	LOG_DBG("SETUP %02x %02x %04x %04x %u", setup->bmRequestType, setup->bRequest,
+		sys_le16_to_cpu(setup->wValue), sys_le16_to_cpu(setup->wIndex),
+		sys_le16_to_cpu(setup->wLength));
+
+	if (USB_REQTYPE_GET_DIR(setup->bmRequestType) == USB_REQTYPE_DIR_TO_DEVICE) {
+		priv->ctrl_out_rem = sys_le16_to_cpu(setup->wLength);
+	} else {
+		priv->ctrl_out_rem = 0U;
+	}
+
+	/* Control endpoint STALL is cleared by hardware on SETUP token */
+	udc_get_ep_cfg(dev, USB_CONTROL_EP_OUT)->stat.halted = false;
+	udc_get_ep_cfg(dev, USB_CONTROL_EP_IN)->stat.halted = false;
+
+	udc_setup_received(dev, evt->setup);
+}
+
+static void udc_nct_ctrl_handle_rxpk(const struct device *dev)
+{
+	struct udc_nct_data *priv = udc_get_private(dev);
+	struct udc_ep_config *cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_OUT);
+	uint32_t len = USBD->USBD_CEPDATCNT & 0xFFFFUL;
+	struct net_buf *buf;
+	uint32_t room;
+	int err = 0;
+
+	buf = udc_buf_peek(cfg);
+	if (buf == NULL || !udc_get_buf_info(buf)->data) {
+		LOG_WRN("Control Data OUT without buffer, len %u", len);
+		return;
+	}
+
+	room = MIN(net_buf_tailroom(buf), priv->ctrl_out_rem);
+	if (len > room) {
+		LOG_ERR("Control Data OUT overflow, len %u room %u", len, room);
+		err = -EOVERFLOW;
+	}
+
+	for (uint32_t i = 0U; i < len; i++) {
+		uint8_t byte = USBD->USBD_CEPDAT_BYTE;
+
+		if (i < room) {
+			net_buf_add_u8(buf, byte);
 		}
+	}
+
+	priv->ctrl_out_rem -= MIN(len, room);
+	if (err == 0 && priv->ctrl_out_rem != 0U && len == CEP_MAX_PKT_SIZE) {
+		/* Wait for the next Data OUT packet */
+		udc_nct_ctrl_xfer(dev, USB_CONTROL_EP_OUT);
+		return;
+	}
+
+	buf = udc_buf_get(cfg);
+	udc_submit_ep_event(dev, buf, err);
+}
+
+static void udc_nct_ctrl_handle_txpk(const struct device *dev)
+{
+	struct udc_ep_config *cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_IN);
+	struct net_buf *buf;
+
+	if (!udc_ep_is_busy(cfg)) {
+		return;
+	}
+
+	udc_ep_set_busy(cfg, false);
+	buf = udc_buf_peek(cfg);
+	if (buf == NULL || !udc_get_buf_info(buf)->data) {
+		return;
+	}
+
+	if (buf->len != 0U || udc_ep_buf_has_zlp(buf)) {
+		/* Continue with the next Data IN packet */
+		udc_nct_ctrl_xfer(dev, USB_CONTROL_EP_IN);
+		return;
+	}
+
+	buf = udc_buf_get(cfg);
+	udc_submit_ep_event(dev, buf, 0);
+}
+
+static void udc_nct_ctrl_handle_stsdone(const struct device *dev)
+{
+	struct udc_nct_data *priv = udc_get_private(dev);
+	uint8_t ep = priv->status_out ? USB_CONTROL_EP_OUT : USB_CONTROL_EP_IN;
+	struct udc_ep_config *cfg = udc_get_ep_cfg(dev, ep);
+	struct net_buf *buf;
+
+	buf = udc_buf_peek(cfg);
+	if (buf == NULL || !udc_get_buf_info(buf)->status) {
+		LOG_DBG("Status stage done without status buffer, ep 0x%02x", ep);
+		return;
+	}
+
+	buf = udc_buf_get(cfg);
+	udc_submit_ep_event(dev, buf, 0);
+}
+
+static void udc_nct_ctrl_handle_reset(const struct device *dev)
+{
+	const struct udc_nct_config *config = dev->config;
+	struct udc_nct_data *priv = udc_get_private(dev);
+
+	for (int i = 0; i < config->num_bidir_endpoints; i++) {
+		config->ep_cfg_out[i].stat.halted = false;
+		config->ep_cfg_in[i].stat.halted = false;
+		nct_ep_set_busy(dev, config->ep_cfg_out[i].addr, false);
+		nct_ep_set_busy(dev, config->ep_cfg_in[i].addr, false);
+		priv->ep_data[i].in_batch_pkts = 0U;
+	}
+
+	/*
+	 * Control endpoint buffers are kept across bus reset, obsolete Data
+	 * and Status stage buffers are cancelled on the next SETUP.
+	 */
+	priv->ctrl_out_rem = 0U;
+	USBD->USBD_FADDR = 0;
+	usbd_reset_dma();
+	usbd_flush_all_ep();
+	udc_nct_reset_ep_ram_state(dev);
+	/* Drop latched CEP/EP status bits from pre-reset transactions. */
+	usbd_clear_all_ep_intsts();
+	usbd_setup_control_pipe();
+	USBD->USBD_GINTEN |= BIT(NCT_USBD_GINTEN_CEPIEN);
+
+	if (udc_is_enabled(dev)) {
+		udc_submit_event(dev, UDC_EVT_RESET, 0);
 	}
 }
 
 static void udc_nct_ctrl_process_evt(const struct device *dev,
-					     const struct udc_nct_ctrl_evt *evt)
+				     const struct udc_nct_ctrl_evt *evt)
 {
-	struct net_buf *buf = evt->buf;
-	struct udc_nct_data *priv = udc_get_private(dev);
-	const struct udc_nct_config *config = dev->config;
-	struct udc_data *data = dev->data;
-	int err = 0;
-	uint16_t wLength;	
-
 	switch (evt->type) {
 	case CTRL_EVT_SETUP:
-		if (buf == NULL) {
-			LOG_ERR("SETUP evt without buffer");
-			return;
-		}
-
-		udc_nct_ctrl_drop_active_dout(dev, "setup-new");
-
-		nct_ctrl_update_stage(dev, buf);
-		LOG_DBG("CTL SETUP evt stage=%u setup#%u wLen=%u queued=%u",
-			(uint32_t)priv->ctrl_stage,
-			(uint32_t)evt->setup_seq,
-			(uint32_t)nct_data_stage_length(buf),
-			(uint32_t)priv->ctrl_out_queued);
-udc_nct_log_ctrl_buf_meta("CTL SETUP buf", buf);
-udc_nct_log_ep0_out_head(dev, "setup-before-feed");
-
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT)) {
-			/* control write */
-			wLength = nct_data_stage_length(buf);
-			if (udc_nct_ctrl_alloc_active_dout(dev, wLength) == NULL) {
-				err = -ENOMEM;
-				err = udc_submit_ep_event(dev, buf, err);
-			}
-udc_nct_log_ep0_out_head(dev, "setup-after-data-feed");
-		} else if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_IN)) {
-			/* control read */
-			err = nct_ctrl_submit_s_in_status(dev);
-		} else {
-			/* no data stage */
-			err = nct_ctrl_submit_s_status(dev);
-		}
-
-		if (err != 0) {
-			LOG_ERR("CEP setup submit failed: %d", err);
-		}
-
-		nct_ep_set_busy(dev, USB_CONTROL_EP_OUT, false);
+		udc_nct_ctrl_handle_setup(dev, evt);
 		break;
-
 	case CTRL_EVT_RXPK:
-		if (buf == NULL) {
-			LOG_ERR("RXPK evt without buffer");
-			return;
-		}
-
-		LOG_DBG("CTL RXPK evt: stage=%u was_status_out=%u rx_len=%u",
-			(uint32_t)priv->ctrl_stage,
-			(uint32_t)evt->was_status_out,
-			(uint32_t)evt->rx_len);
-udc_nct_log_ctrl_buf_meta("CTL RXPK buf", buf);
-		LOG_DBG("CTL RXPK total=%u", (uint32_t)udc_nct_buf_total_len(buf));
-		udc_nct_log_ctrl_out_buf("CTL RXPK data", buf);
-
-		if (evt->was_status_out) {
-			net_buf_unref(buf);
-			break;
-		}
-
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT) && data->setup != NULL) {
-			const uint16_t expected_len = nct_setup_wlength(data->setup);
-			const size_t have_len = udc_nct_buf_total_len(buf);
-
-			if (have_len < expected_len && evt->rx_len == CEP_MAX_PKT_SIZE) {
-				struct udc_ep_config *out_cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_OUT);
-
-				LOG_DBG("CTL RXPK partial: have=%u expect=%u last_pkt=%u",
-					(uint32_t)have_len,
-					(uint32_t)expected_len,
-					(uint32_t)evt->rx_len);
-udc_nct_log_ep0_out_head(dev, "partial-before-requeue");
-
-				if (out_cfg == NULL) {
-					k_spinlock_key_t state_key = k_spin_lock(&priv->state_lock);
-
-					priv->ctrl_out_active = NULL;
-					k_spin_unlock(&priv->state_lock, state_key);
-
-					LOG_ERR("control OUT endpoint config missing");
-					net_buf_unref(buf);
-					return;
-				}
-
-udc_nct_log_ctrl_buf_meta("CTL RXPK partial active", buf);
-				{
-					unsigned int lock_key = irq_lock();
-
-					err = udc_nct_kick_ep_sync(dev, out_cfg);
-					irq_unlock(lock_key);
-				}
-				if (err != 0) {
-					LOG_ERR("control OUT re-arm failed: %d", err);
-				}
-
-				break;
-			}
-		}
-
-		{
-			k_spinlock_key_t state_key = k_spin_lock(&priv->state_lock);
-
-			if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT) && priv->ctrl_out_active == buf) {
-				priv->ctrl_out_active = NULL;
-			}
-			k_spin_unlock(&priv->state_lock, state_key);
-		}
-
-		err = usbd_ctrl_feed_dout(dev, SETUP_PKT_SIZE);
-		if (err == -ENOMEM) {
-			err = udc_submit_ep_event(dev, buf, err);
-		}
-udc_nct_log_ep0_out_head(dev, "rxpk-after-setup-feed");
-
-		nct_ctrl_update_stage(dev, buf);
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_IN)) {
-udc_nct_log_ctrl_buf_meta("CTL RXPK submit status-in", buf);
-			err = nct_ctrl_submit_s_out_status(dev, buf);
-			if (err != 0) {
-				LOG_ERR("control OUT status-IN submit failed: %d", err);
-			}
-		}
+		udc_nct_ctrl_handle_rxpk(dev);
 		break;
-
 	case CTRL_EVT_TXPK:
-		if (buf == NULL) {
-			LOG_ERR("TXPK evt without buffer");
-			return;
-		}
-
-		err = udc_nct_handle_ctrl_in_done(dev, buf, evt);
-		if (err != 0) {
-			LOG_ERR("ctrl IN done handling failed: %d", err);
-		}
+		udc_nct_ctrl_handle_txpk(dev);
 		break;
-
 	case CTRL_EVT_STSDONE:
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_IN) || nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_NO_DATA)) {
-			/*
-			 * EP0 zero-length status ACK is completed by STSDONE on this controller.
-			 * udc_nct_handle_ctrl_in_done() will call nct_ctrl_submit_status()
-			 * which synchronously invokes event_cb() with status flag set.
-			 */
-			struct net_buf *in_buf = nct_buf_get(dev, USB_CONTROL_EP_IN);
-
-			if (in_buf != NULL) {
-				nct_ep_set_busy(dev, USB_CONTROL_EP_IN, false);
-				err = udc_nct_handle_ctrl_in_done(dev, in_buf, NULL);
-				if (err != 0) {
-					LOG_ERR("control status IN submit on stsdone failed: %d", err);
-				}
-			} else {
-				LOG_DBG("CTL[stsdone] status-in without IN buffer");
-			}
-			/* prepare for next SETUP. */
-			err = udc_nct_rearm_setup_stage(dev, "stsdone-status-in");
-		} else if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_IN)) {
-			/*
-			 * Zero-length DATA_IN completion uses STSDONE on this controller.
-			 * Re-enter the common control-IN completion path so it can advance
-			 * from DATA_IN to STATUS_OUT after the requested ZLP is sent.
-			 */
-			struct net_buf *in_buf = nct_buf_get(dev, USB_CONTROL_EP_IN);
-
-			if (in_buf != NULL) {
-				nct_ep_set_busy(dev, USB_CONTROL_EP_IN, false);
-				err = udc_nct_handle_ctrl_in_done(dev, in_buf, NULL);
-				if (err != 0) {
-					LOG_ERR("control data IN ZLP completion failed: %d", err);
-				}
-			} else {
-				LOG_DBG("CTL[stsdone] data-in zlp without IN buffer");
-			}
-		} else if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_OUT)) {
-			/*
-			 * Some controllers signal STATUS OUT completion via STSDONE rather than
-			 * RXPK for zero-length status stage. Treat this as a fallback completion
-			 * path to avoid getting stuck in STATUS OUT and triggering host reset.
-			 * nct_ctrl_submit_status() synchronously invokes event_cb() with status flag set.
-			 */
-			struct net_buf *st_buf = nct_buf_get(dev, USB_CONTROL_EP_OUT);
-
-			if (st_buf != NULL) {
-				udc_nct_ctrl_out_buf_popped(dev);
-				nct_ep_set_busy(dev, USB_CONTROL_EP_OUT, false);
-				nct_ctrl_update_stage(dev, st_buf);
-				err = nct_ctrl_submit_status(dev, st_buf);
-				if (err != 0) {
-					LOG_ERR("control status OUT submit on stsdone failed: %d", err);
-				}
-			} else {
-				LOG_DBG("CTL[stsdone] status-out without OUT buffer");
-			}
-
-			/* prepare for next SETUP. */
-			err = udc_nct_rearm_setup_stage(dev, "stsdone-status-out");
-		}
+		udc_nct_ctrl_handle_stsdone(dev);
 		break;
-
 	case CTRL_EVT_RESET:
-		/* Drop stale queued control events captured before bus reset. */
-		k_msgq_purge(&priv->ctrl_evt_msgq);
-		priv->ctrl_stage = NCT_CTRL_STAGE_SETUP;
-
-		for (int i = 0; i < config->num_bidir_endpoints; i++) {
-			config->ep_cfg_out[i].stat.halted = false;
-			config->ep_cfg_in[i].stat.halted = false;
-			nct_ep_set_busy(dev, config->ep_cfg_out[i].addr, false);
-			nct_ep_set_busy(dev, config->ep_cfg_in[i].addr, false);
-			priv->ep_data[i].in_batch_pkts = 0U;
-		}
-
-		/* Reset software queue state before re-arming control transfer flow. */
-		udc_nct_ctrl_drop_active_dout(dev, "bus-reset");
-		udc_nct_ep_purge_queued(dev, USB_CONTROL_EP_IN);
-		priv->ctrl_out_queued = 0U;
-		USBD->USBD_FADDR = 0;
-		usbd_reset_dma();
-		usbd_flush_all_ep();
-		udc_nct_reset_ep_ram_state(dev);
-		usbd_setup_control_pipe();
-		/* Drop latched CEP/EP status bits from pre-reset transactions. */
-		usbd_clear_all_ep_intsts();
-		/* Re-arm control endpoint setup reception after bus reset. */
-		USBD->USBD_GINTEN |= BIT(NCT_USBD_GINTEN_CEPIEN);
-		/*
-		 * Top-up control OUT setup buffers immediately in event thread
-		 * to minimize the reset re-arm interrupt window.
-		 */
-		err = usbd_ctrl_feed_dout(dev, SETUP_PKT_SIZE);
-		if (err != 0) {
-			LOG_WRN("bus-reset-refill immediate feed failed: %d, fallback defer", err);
-			udc_nct_schedule_ctrl_out_refill_force(dev, SETUP_PKT_SIZE,
-					      "bus-reset-refill-fallback");
-		}
-		LOG_DBG("USB RSTIF: rearm CEP GINTEN=0x%08x CEPINTEN=0x%08x",
-			USBD->USBD_GINTEN, USBD->USBD_CEPINTEN);
-		if (udc_is_enabled(dev)) {
-			udc_submit_event(dev, UDC_EVT_RESET, 0);
-		}
-		priv->ctrl_reset_pending = 0U;
+		udc_nct_ctrl_handle_reset(dev);
 		break;
-
+	case CTRL_EVT_XFER:
+		udc_nct_ctrl_xfer(dev, evt->ep);
+		break;
 	default:
-		LOG_WRN("unknown ctrl evt type=%u", evt->type);
+		LOG_WRN("Unknown control event %u", evt->type);
 		break;
 	}
 }
 
 static void udc_nct_cep_isr(const struct device *dev)
 {
-	volatile uint32_t cep_sts = USBD->USBD_CEPINTSTS;
-	volatile uint32_t cep_en = USBD->USBD_CEPINTEN;
-	volatile uint32_t irq = cep_sts & cep_en;
 	struct udc_nct_data *priv = udc_get_private(dev);
-	struct udc_data *data = dev->data;
-	struct udc_nct_ctrl_evt evt = { 0 };
-	struct net_buf *buf;
+	uint32_t irq = USBD->USBD_CEPINTSTS & USBD->USBD_CEPINTEN;
+	struct udc_nct_ctrl_evt evt = {0};
 
-	LOG_DBG("CEP IRQ: raw=0x%08x en=0x%08x irq=0x%08x stage=%u", 
-		(uint32_t)cep_sts, (uint32_t)cep_en, (uint32_t)irq, (uint32_t)priv->ctrl_stage);
-
-	/*
-	 * Check STSDONE before SETUP to ensure correct event ordering when both
-	 * arrive simultaneously (irq=0x402). STSDONE must be enqueued first so it's
-	 * processed before the new SETUP changes the control stage state.
-	 */
-	if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_STSDONEIF)) {
-		USBD->USBD_CEPINTSTS = BIT(NCT_USBD_CEPINTSTS_STSDONEIF);
-
-		evt.type = CTRL_EVT_STSDONE;
-		if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_SETUPPKIF)) {
-			evt.setup_seq = priv->dbg_setup_seq > 0 ? priv->dbg_setup_seq - 1 : 0;
-		} else {
-			evt.setup_seq = priv->dbg_setup_seq;
-		}
-
-		udc_nct_ctrl_enqueue_evt(dev, &evt);
-	}
-
-
-	if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_SETUPTKIF)) {
-		USBD->USBD_CEPINTSTS = BIT(NCT_USBD_CEPINTSTS_SETUPTKIF);
-
-		if (nct_ep_is_busy(dev, USB_CONTROL_EP_OUT) || nct_ep_is_busy(dev, USB_CONTROL_EP_IN)) {
-			LOG_ERR("SETUPTKIF while CEP busy, ceps=0x%08x cepe=0x%08x",
-				(uint32_t)USBD->USBD_CEPINTSTS,
-				(uint32_t)USBD->USBD_CEPINTEN);
-		}
-	}
-
-	if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_SETUPPKIF)) {
-		USBD->USBD_CEPINTSTS = BIT(NCT_USBD_CEPINTSTS_SETUPPKIF);
-
-		nct_ep_set_busy(dev, USB_CONTROL_EP_OUT, false);
-		nct_ep_set_busy(dev, USB_CONTROL_EP_IN, false);
-
-		/* copy setup packet from hardware registers to private buffer */
-		priv->setup[0] = (uint8_t)(USBD->USBD_SETUP1_0 & 0xfful);
-		priv->setup[1] = (uint8_t)((USBD->USBD_SETUP1_0 >> 8) & 0xfful);
-		priv->setup[2] = (uint8_t)(USBD->USBD_SETUP3_2 & 0xfful);
-		priv->setup[3] = (uint8_t)((USBD->USBD_SETUP3_2 >> 8) & 0xfful);
-		priv->setup[4] = (uint8_t)(USBD->USBD_SETUP5_4 & 0xfful);
-		priv->setup[5] = (uint8_t)((USBD->USBD_SETUP5_4 >> 8) & 0xfful);
-		priv->setup[6] = (uint8_t)(USBD->USBD_SETUP7_6 & 0xfful);
-		priv->setup[7] = (uint8_t)((USBD->USBD_SETUP7_6 >> 8) & 0xfful);	
-
-		LOG_INF("SETUP bm=0x%02x bReq=0x%02x wValue=0x%04x wIndex=0x%04x wLen=%u stage=%u",
-			priv->setup[0],
-			priv->setup[1],
-			(uint32_t)(priv->setup[2] | ((uint16_t)priv->setup[3] << 8)),
-			(uint32_t)(priv->setup[4] | ((uint16_t)priv->setup[5] << 8)),
-			(uint32_t)(priv->setup[6] | ((uint16_t)priv->setup[7] << 8)),
-			(uint32_t)priv->ctrl_stage);
-
-		priv->dbg_setup_seq++;
-
-		/* copy setup packet to a net_buf and enqueue for processing in thread context */
-		buf = nct_buf_get(dev, USB_CONTROL_EP_OUT);
-		if (buf == NULL) {
-			return;
-		}
-
-		udc_nct_ctrl_out_buf_popped_locked(dev);
-LOG_DBG("CTL SETUP pop setup#%u queued=%u", (uint32_t)priv->dbg_setup_seq, (uint32_t)priv->ctrl_out_queued);
-
-		net_buf_reset(buf);
-		net_buf_add_mem(buf, priv->setup, SETUP_PKT_SIZE);
-		nct_ep_buf_set_setup(buf);
-udc_nct_log_ctrl_buf_meta("CTL SETUP pop buf", buf);
-udc_nct_log_ep0_out_head(dev, "setup-pop-next-head");
-
-		evt.type = CTRL_EVT_SETUP;
-		evt.setup_seq = priv->dbg_setup_seq;
-		evt.buf = buf;
-		udc_nct_ctrl_enqueue_evt(dev, &evt);
-	}	
+	/* SETUPPKIF is cleared after the SETUP data is read */
+	USBD->USBD_CEPINTSTS = irq & ~BIT(NCT_USBD_CEPINTSTS_SETUPPKIF);
 
 	if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_RXPKIF)) {
-		uint32_t len;
-		uint32_t copied;
-		size_t have_len = 0U;
-		uint16_t expected_len = 0U;
-		bool was_status_out;
-
-		USBD->USBD_CEPINTSTS = BIT(NCT_USBD_CEPINTSTS_RXPKIF);
-
-		/*
-		 * data_out or status_out packet received, read bytes from hardware
-		 * registers to buffer
-		 */
-		len = USBD->USBD_CEPDATCNT & 0xFFFFul;
-		was_status_out = nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_OUT);
-		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT) && priv->ctrl_out_active != NULL) {
-			buf = priv->ctrl_out_active;
-			LOG_DBG("CTL RXPK use active OUT len=%u stage=%u setup#%u",
-				(uint32_t)len,
-				(uint32_t)priv->ctrl_stage,
-				(uint32_t)priv->dbg_setup_seq);
-udc_nct_log_ctrl_buf_meta("CTL RXPK active buf", buf);
-		} else {
-			buf = nct_buf_get(dev, USB_CONTROL_EP_OUT);
-		}
-
-		if (buf != NULL) {
-			if (buf != priv->ctrl_out_active) {
-					udc_nct_ctrl_out_buf_popped_locked(dev);
-				LOG_DBG("CTL RXPK pop len=%u queued=%u stage=%u setup#%u",
-					(uint32_t)len,
-					(uint32_t)priv->ctrl_out_queued,
-					(uint32_t)priv->ctrl_stage,
-					(uint32_t)priv->dbg_setup_seq);
-udc_nct_log_ctrl_buf_meta("CTL RXPK pop buf", buf);
-udc_nct_log_ep0_out_head(dev, "rxpk-pop-next-head");
-			}
-
-			copied = udc_nct_read_cep_into_buf(buf, len);
-			if (copied != len) {
-				LOG_WRN("CEP RX copied %u of %u bytes", copied, len);
-			}
-
-			have_len = udc_nct_buf_total_len(buf);
-			if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT) && data->setup != NULL) {
-				expected_len = nct_setup_wlength(data->setup);
-			}
-
-			nct_ep_set_busy(dev, USB_CONTROL_EP_OUT, false);
-
-			if (buf == priv->ctrl_out_active && expected_len > 0U &&
-			    have_len < expected_len && len == CEP_MAX_PKT_SIZE) {
-				struct udc_ep_config *out_cfg = udc_get_ep_cfg(dev, USB_CONTROL_EP_OUT);
-
-				LOG_DBG("CTL RXPK partial in ISR: have=%u expect=%u last_pkt=%u",
-					(unsigned int)have_len,
-					(unsigned int)expected_len,
-					(unsigned int)len);
-
-				if (out_cfg == NULL) {
-					LOG_ERR("control OUT endpoint config missing");
-					return;
-				}
-
-				if (udc_nct_kick_ep(dev, out_cfg) != 0) {
-					LOG_ERR("control OUT partial re-arm failed");
-				}
-
-				return;
-			}
-
-			evt.type = CTRL_EVT_RXPK;
-			evt.buf = buf;
-			evt.setup_seq = priv->dbg_setup_seq;
-			evt.was_status_out = was_status_out ? 1U : 0U;
-			evt.rx_len = (uint16_t)len;
-			udc_nct_ctrl_enqueue_evt(dev, &evt);
-		} 
-		else {
-			/*
-			 * Expected timing window:
-			 * RXPK can arrive before the queued SETUP event is processed in thread
-			 * context and before the next OUT buffer is prepared. In this case the
-			 * host retries in a later frame after software re-arms the buffer.
-			 */
-		}
+		/* Block Data OUT reception until next packet is requested */
+		USBD->USBD_CEPINTEN &= ~BIT(NCT_USBD_CEPINTEN_RXPKIEN);
+		evt.type = CTRL_EVT_RXPK;
+		(void)udc_nct_ctrl_post(dev, &evt);
 	}
 
 	if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_TXPKIF)) {
-		USBD->USBD_CEPINTSTS = BIT(NCT_USBD_CEPINTSTS_TXPKIF);
+		evt.type = CTRL_EVT_TXPK;
+		(void)udc_nct_ctrl_post(dev, &evt);
+	}
 
-		buf = nct_buf_get(dev, USB_CONTROL_EP_IN);
-		if (buf != NULL) {
-			nct_ep_set_busy(dev, USB_CONTROL_EP_IN, false);
+	if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_STSDONEIF)) {
+		evt.type = CTRL_EVT_STSDONE;
+		(void)udc_nct_ctrl_post(dev, &evt);
+	}
 
-			evt.type = CTRL_EVT_TXPK;
-			evt.setup_seq = priv->dbg_setup_seq;
-			evt.buf = buf;
-			evt.tx_len = MIN(buf->len, CEP_MAX_PKT_SIZE);
-			udc_nct_ctrl_enqueue_evt(dev, &evt);
-		} else {
-			LOG_ERR("CEP TXPK drop: no IN buf stage=%u", (uint32_t)priv->ctrl_stage);
+	/*
+	 * Data OUT received after SETUP does not set RXPKIF until SETUPPKIF is
+	 * cleared, check SETUP as the last item.
+	 */
+	if (IS_BIT_SET(irq, NCT_USBD_CEPINTSTS_SETUPPKIF)) {
+		/* Block Data OUT reception until Data OUT buffer is enqueued */
+		USBD->USBD_CEPINTEN &= ~BIT(NCT_USBD_CEPINTEN_RXPKIEN);
+
+		sys_put_le16(USBD->USBD_SETUP1_0, &evt.setup[0]);
+		sys_put_le16(USBD->USBD_SETUP3_2, &evt.setup[2]);
+		sys_put_le16(USBD->USBD_SETUP5_4, &evt.setup[4]);
+		sys_put_le16(USBD->USBD_SETUP7_6, &evt.setup[6]);
+		USBD->USBD_CEPINTSTS = BIT(NCT_USBD_CEPINTSTS_SETUPPKIF);
+
+		evt.type = CTRL_EVT_SETUP;
+		atomic_inc(&priv->setup_cnt);
+		if (udc_nct_ctrl_post(dev, &evt) != 0) {
+			atomic_dec(&priv->setup_cnt);
 		}
 	}
 }
@@ -2008,9 +1193,8 @@ static void udc_nct_isr(const struct device *dev)
 #if defined(DBG_USBD_IRQ)					
 			LOG_DBG("reset_isr");
 #endif
-			priv->ctrl_reset_pending = 1U;
 			evt.type = CTRL_EVT_RESET;
-			udc_nct_ctrl_enqueue_evt(dev, &evt);
+			(void)udc_nct_ctrl_post(dev, &evt);
 
 			/* Clear Bus interrupt flag */
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_RSTIF);
@@ -2310,34 +1494,16 @@ static ALWAYS_INLINE void udc_nct_thread_handler(void *const arg)
 	LOG_INF("UDC NCT driver %p thread started", dev);
 	while (true) {
 		if (k_msgq_get(&priv->ctrl_evt_msgq, &evt, K_MSEC(1)) == 0) {
-			if (priv->ctrl_reset_pending != 0U && evt.type != CTRL_EVT_RESET) {
-				LOG_DBG("drop stale ctrl evt while reset pending #%u %s", 
-					(uint32_t)evt.evt_seq, udc_nct_evt_name(evt.type));
-				if (evt.buf != NULL) {
-					net_buf_unref(evt.buf);
-				}
-				continue;
-			}
-
 			udc_nct_ctrl_process_evt(dev, &evt);
 
-			/* work only when there are many control events queued up */
+			/* Drain all control events queued up meanwhile */
 			while (k_msgq_get(&priv->ctrl_evt_msgq, &evt, K_NO_WAIT) == 0) {
-				if (priv->ctrl_reset_pending != 0U && evt.type != CTRL_EVT_RESET) {
-					LOG_DBG("drop stale ctrl evt while reset pending #%u %s",
-						(uint32_t)evt.evt_seq, udc_nct_evt_name(evt.type));
-
-					if (evt.buf != NULL) {
-						net_buf_unref(evt.buf);
-					}
-					continue;
-				}
-
 				udc_nct_ctrl_process_evt(dev, &evt);
 			}
 		}
 
-		for (int i = 0; i < config->num_bidir_endpoints; i++) {
+		/* Control endpoint is driven by the control events only */
+		for (int i = 1; i < config->num_bidir_endpoints; i++) {
 			udc_nct_process_ep_queue(dev, &config->ep_cfg_out[i]);
 			udc_nct_process_ep_queue(dev, &config->ep_cfg_in[i]);
 		}
@@ -2353,6 +1519,15 @@ static int udc_nct_ep_enqueue(const struct device *dev,
 	unsigned int lock_key;
 
 	udc_buf_put(cfg, buf);
+
+	if (USB_EP_GET_IDX(cfg->addr) == 0U) {
+		struct udc_nct_ctrl_evt evt = {
+			.type = CTRL_EVT_XFER,
+			.ep = cfg->addr,
+		};
+
+		return udc_nct_ctrl_post(dev, &evt);
+	}
 
 	if (cfg->stat.halted) {
 		LOG_DBG("ep 0x%02x halted", cfg->addr);
@@ -2473,12 +1648,8 @@ static int udc_nct_ep_enable(const struct device *dev,
 	if (ep_idx == 0U) {
 		/* Reserve CEP shared RAM [0..63] for control endpoint. */
 		if (!priv->cep_ram_ready) {
-			usbd_set_ep_buf_addr(NCT_EP_CEP, CEP_BUF_BASE, CEP_MAX_PKT_SIZE);	
-LOG_DBG("CEP RAM range: [%u..%u] (%u bytes)", USBD->USBD_CEPBUFSTART, USBD->USBD_CEPBUFEND, 
-USBD->USBD_CEPBUFEND - USBD->USBD_CEPBUFSTART + 1);
+			usbd_set_ep_buf_addr(NCT_EP_CEP, CEP_BUF_BASE, CEP_MAX_PKT_SIZE);
 			priv->cep_ram_ready = true;
-
-			USBD->USBD_GINTEN |= BIT(NCT_USBD_GINTEN_CEPIEN);			
 		}
 
 		return 0;
@@ -2612,6 +1783,15 @@ static int udc_nct_ep_set_halt(const struct device *dev,
 {
 	LOG_DBG("Set halt ep 0x%02x", cfg->addr);
 
+	if (USB_EP_GET_IDX(cfg->addr) == 0U) {
+		/*
+		 * Control endpoint STALL, NAKCLR is cleared at the same time and
+		 * the STALL is cleared by hardware on the next SETUP token.
+		 */
+		USBD_SET_CEP_STATE(USBD_CEPCTL_STALL);
+		return 0;
+	}
+
 	cfg->stat.halted = true;
 
 	return 0;
@@ -2631,11 +1811,9 @@ static int udc_nct_ep_clear_halt(const struct device *dev,
 /* UDC set address */
 static int udc_nct_set_address(const struct device *dev, const uint8_t addr)
 {
-	struct udc_nct_data *priv = udc_get_private(dev);
-
 	LOG_DBG("Set new address %u for %p", addr, dev);
-	priv->new_addr = addr;
-	USBD->USBD_FADDR = priv->new_addr;
+	USBD->USBD_FADDR = addr;
+
 	return 0;
 }
 
@@ -2659,50 +1837,35 @@ static enum udc_bus_speed udc_nct_device_speed(const struct device *dev)
 static int udc_nct_enable(const struct device *dev)
 {
 	const struct udc_nct_config *config = dev->config;
-	struct udc_nct_data *priv = udc_get_private(dev);
-	int err;
 
 	LOG_DBG("Enable device %p", dev);
-
-	err = pinctrl_apply_state(config->pincfg, PINCTRL_STATE_DEFAULT);
-	if (err == -ENOENT) {
-		LOG_WRN("No pinctrl default state for %s, continue", dev->name);
-	} else if (err != 0) {
-		LOG_ERR("pinctrl default apply failed: %d", err);
-		return err;
-	}
-
-	/* prepare control OUT queue and buffers before enabling interrupts */
-	priv->ctrl_out_queued = 0U;
-	err = usbd_ctrl_feed_dout(dev, SETUP_PKT_SIZE);
-	if (err != 0) {
-		LOG_ERR("Failed to pre-feed control OUT buffer: %d", err);
-		return err;
-	}
-
-	/* PHY ready, enable pull-up to signal presence to host. */
-	USBD->USBD_PHYCTL |= BIT(NCT_USBD_PHYCTL_DPPUEN);
 
 	usbd_reset_dma();
 	usbd_flush_all_ep();
 
-	usbd_setup_control_pipe();
-	
-
 	USBD->USBD_FADDR = 0;
 	USBD->USBD_OPER = (config->speed_idx == 2) ? BIT(NCT_USBD_OPER_HISPDEN) : 0;
 
+	/* Drop stale CEP/EP and bus status before enabling interrupts */
+	usbd_clear_all_ep_intsts();
+	USBD->USBD_BUSINTSTS = USBD->USBD_BUSINTSTS;
+
+	usbd_setup_control_pipe();
+
 	USBD->USBD_BUSINTEN = BIT(NCT_USBD_BUSINTEN_RESUMEIEN) |
-						  BIT(NCT_USBD_BUSINTEN_SUSPENDIEN) |
-						  BIT(NCT_USBD_BUSINTEN_RSTIEN) |
-						  BIT(NCT_USBD_BUSINTEN_VBUSDETIEN);
+			      BIT(NCT_USBD_BUSINTEN_SUSPENDIEN) |
+			      BIT(NCT_USBD_BUSINTEN_RSTIEN) |
+			      BIT(NCT_USBD_BUSINTEN_VBUSDETIEN);
 
-	USBD->USBD_GINTEN = BIT(NCT_USBD_GINTEN_USBIEN);
-
-	LOG_INF("enable: GINTEN=0x%08x BUSINTEN=0x%08x OPER=0x%08x PHYCTL=0x%08x",
-		USBD->USBD_GINTEN, USBD->USBD_BUSINTEN, USBD->USBD_OPER, USBD->USBD_PHYCTL);
+	USBD->USBD_GINTEN = BIT(NCT_USBD_GINTEN_USBIEN) | BIT(NCT_USBD_GINTEN_CEPIEN);
 
 	irq_enable(DT_INST_IRQN(0));
+
+	/* Controller is ready, enable pull-up to signal presence to host. */
+	USBD->USBD_PHYCTL |= BIT(NCT_USBD_PHYCTL_DPPUEN);
+
+	LOG_DBG("enable: GINTEN 0x%08x BUSINTEN 0x%08x OPER 0x%08x PHYCTL 0x%08x",
+		USBD->USBD_GINTEN, USBD->USBD_BUSINTEN, USBD->USBD_OPER, USBD->USBD_PHYCTL);
 
 	return 0;
 }
@@ -2764,6 +1927,16 @@ static int udc_nct_driver_preinit(const struct device *dev)
 
 	uint64_t st;
 
+	/*
+	 * Pin configuration selects the USB PHY clock source, the clock source
+	 * must be switched before the PHY is enabled.
+	 */
+	err = pinctrl_apply_state(config->pincfg, PINCTRL_STATE_DEFAULT);
+	if (err != 0 && err != -ENOENT) {
+		LOG_ERR("Failed to apply pinctrl state: %d", err);
+		return err;
+	}
+
 	/* Enable USB PHY and drive SE0 */
 	USBD->USBD_PHYCTL = BIT(NCT_USBD_PHYCTL_PHYEN);
 
@@ -2783,13 +1956,11 @@ static int udc_nct_driver_preinit(const struct device *dev)
 		}
 	}
 
-	priv->dev = dev;
 	priv->cep_ram_ready = false;
+	atomic_clear(&priv->setup_cnt);
 
-	k_msgq_init(&priv->ctrl_evt_msgq, priv->ctrl_evt_msgq_buffer, 
-		sizeof(struct udc_nct_ctrl_evt), NCT_CTRL_EVT_Q_LEN);
-
-	k_work_init(&priv->ctrl_status_out_work, udc_nct_ctrl_status_out_work_handler);
+	k_msgq_init(&priv->ctrl_evt_msgq, priv->ctrl_evt_msgq_buffer,
+		    sizeof(struct udc_nct_ctrl_evt), NCT_CTRL_EVT_Q_LEN);
 
 	data->caps.rwup = true;
 	data->caps.out_ack = false;

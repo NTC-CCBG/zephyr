@@ -122,7 +122,7 @@
 
 &usbd20 {
 	status = "okay";
-	pinctrl-0 = <&usbdphy_en &usbdphy_clk_external>;
+	pinctrl-0 = <&usbdphy_en>;
 	pinctrl-names = "default";
 };
 
