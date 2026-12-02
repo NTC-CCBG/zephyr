@@ -582,13 +582,7 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 		/* Drop stale OUT receive flags before enabling RX interrupts. */
 		USBD->EP[ep_idx - 1].USBD_EPINTSTS = BIT(NCT_USBD_EPINTSTS_RXPKIF) |
 						 BIT(NCT_USBD_EPINTSTS_SHORTRXIF);
-		if (priv->ep_data[ep_idx].type == USBD_EP_CFG_TYPE_ISO) {
-			/* SHORTRXIF is only reported for bulk OUT short packets. */
-			USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_RXPKIEN);
-		} else {
-			USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_RXPKIEN) |
-							 BIT(NCT_USBD_EPINTEN_SHORTRXIEN);
-		}
+		USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_RXPKIEN);
 		return 0;
 	}
 
@@ -1251,27 +1245,15 @@ static void udc_nct_isr(const struct device *dev)
 			continue;
 		}
 
-		uint32_t len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
-		int err;
-
-		/* A bulk zero length packet is reported by SHORTRXIF only. */
-		if (len == 0U && priv->ep_data[ep_hw + 1U].type != USBD_EP_CFG_TYPE_ISO &&
-		    !IS_BIT_SET(epintsts_raw, NCT_USBD_EPINTSTS_SHORTRXIF)) {
-			continue;
-		}
-
 		/*
-		 * Without a queued buffer the packet stays in the packet buffer,
-		 * the next enqueue resumes it.
+		 * The OUT packet buffer holds one packet, RXPKIF is set once for
+		 * each received packet, including a zero length packet. Without
+		 * a queued buffer the packet stays in the packet buffer, the next
+		 * enqueue resumes it.
 		 */
-		err = udc_nct_handle_out_pkt(dev, ep_addr, len);
-		while (err == 0) {
-			len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
-			if (len == 0U) {
-				break;
-			}
-
-			err = udc_nct_handle_out_pkt(dev, ep_addr, len);
+		if (IS_BIT_SET(irq_ep, NCT_USBD_EPINTSTS_RXPKIF)) {
+			(void)udc_nct_handle_out_pkt(dev, ep_addr,
+						     USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul);
 		}
 	}
 
