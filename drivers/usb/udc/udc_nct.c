@@ -27,19 +27,6 @@ LOG_MODULE_REGISTER(udc_nct, CONFIG_UDC_DRIVER_LOG_LEVEL);
 /* Timeout for USB PHY clock ready (Unit: ms) */
 #define NCT_USB_PHY_TIMEOUT			(50)
 
-/* Timeout for USB Write Data to Host (Unit: ms) */
-#define NCT_USB_WRITE_TIMEOUT			(200)
-
-/*
- * Optional DMA acceleration switches for bulk data moves.
- * Keep TX/RX independent so throughput/CPU impact can be measured separately.
- */
-/* #define UDC_NCT_DMA_TX_ENABLE */
-/* #define UDC_NCT_DMA_RX_ENABLE */
-
-/* defined only for debug ISR */
-/* #define DBG_USBD_IRQ */
-
 /* Endpoint index enum */
 enum {
 	EPA = 0,
@@ -59,7 +46,7 @@ enum {
 
 #define NCT_EP_HW_FIRST				(EPA)
 #define NCT_EP_HW_LAST				(EPL)
-#define NCT_EP_CEP					(CEP)
+#define NCT_EP_CEP				(CEP)
 
 /*
  * num_bidir_endpoints = 13 => 1 cep + 12 ep
@@ -69,23 +56,22 @@ enum {
  *   cep.ep2 = bulk_in
  */
 
-#define NUM_OF_EP_MAX					(DT_INST_PROP(0, num_bidir_endpoints))
-#define USB_RAM_SIZE					(DT_INST_PROP(0, usbd_ram_size))
-	#define CEP_BUF_BASE					(0)
-	#define CEP_MAX_PKT_SIZE				(64)
-	#define EP_MAX_PKT_SIZE					(1024)
+#define NUM_OF_EP_MAX				(DT_INST_PROP(0, num_bidir_endpoints))
+#define USB_RAM_SIZE				(DT_INST_PROP(0, usbd_ram_size))
+#define CEP_BUF_BASE				(0)
+#define CEP_MAX_PKT_SIZE			(64)
+#define EP_MAX_PKT_SIZE				(1024)
 
-#define USBD_BASE_ADDR					(DT_INST_REG_ADDR(0))
-#define USBD							((struct usbd_reg *) USBD_BASE_ADDR)
-
+#define USBD_BASE_ADDR				(DT_INST_REG_ADDR(0))
+#define USBD					((struct usbd_reg *)USBD_BASE_ADDR)
 
 #define USBD_EP_CFG_DIR_MASK			((uint32_t)0x00000008ul)
-	#define USBD_EP_CFG_DIR_IN				((uint32_t)0x00000008ul)
-	#define USBD_EP_CFG_DIR_OUT				((uint32_t)0x00000000ul)
+#define USBD_EP_CFG_DIR_IN			((uint32_t)0x00000008ul)
+#define USBD_EP_CFG_DIR_OUT			((uint32_t)0x00000000ul)
 #define USBD_EP_CFG_TYPE_MASK			((uint32_t)0x00000006ul)
-	#define USBD_EP_CFG_TYPE_BULK			((uint32_t)0x00000002ul)
-	#define USBD_EP_CFG_TYPE_INT			((uint32_t)0x00000004ul)
-	#define USBD_EP_CFG_TYPE_ISO			((uint32_t)0x00000006ul)
+#define USBD_EP_CFG_TYPE_BULK			((uint32_t)0x00000002ul)
+#define USBD_EP_CFG_TYPE_INT			((uint32_t)0x00000004ul)
+#define USBD_EP_CFG_TYPE_ISO			((uint32_t)0x00000006ul)
 
 /* EPRSPCTL MODE[2:1]: IN endpoint operation mode */
 #define UDC_NCT_EPRSPCTL_MODE_MASK		GENMASK(2, 1)
@@ -94,22 +80,16 @@ enum {
 #define UDC_NCT_EPRSPCTL_MODE_FLY		2U
 
 #define USBD_SET_CEP_STATE(flag)		(USBD->USBD_CEPCTL = (flag))
-#define USBD_CEPCTL_NAKCLR				((uint32_t)0x00000000ul)
-#define USBD_CEPCTL_STALL				((uint32_t)0x00000002ul)
-#define USBD_CEPCTL_ZEROLEN				((uint32_t)0x00000004ul)
-#define USBD_CEPCTL_FLUSH				((uint32_t)0x00000008ul)
-
+#define USBD_CEPCTL_NAKCLR			((uint32_t)0x00000000ul)
+#define USBD_CEPCTL_STALL			((uint32_t)0x00000002ul)
+#define USBD_CEPCTL_ZEROLEN			((uint32_t)0x00000004ul)
+#define USBD_CEPCTL_FLUSH			((uint32_t)0x00000008ul)
 
 /*
- * Non-control EP RAM allocation policy
+ * Non-control endpoint RAM allocation: an IN endpoint gets
+ * UDC_NCT_EP_RAM_MULTIPLIER times its MPS, an OUT endpoint gets its MPS.
  */
-#define UDC_NCT_EP_RAM_ALLOC_AVG_BY_COUNT				(0U)
-#define UDC_NCT_EP_RAM_ALLOC_BULKIN_MULT_BULKOUT_MPS	(1U)
-
-/* Default policy: CEP=64, remaining RAM split equally to 2 non-control EPs. */
-#define UDC_NCT_EP_RAM_ALLOC_STRATEGY			UDC_NCT_EP_RAM_ALLOC_BULKIN_MULT_BULKOUT_MPS
-#define UDC_NCT_EP_RAM_AVG_NON_CTRL_EP_COUNT	(2U)
-	#define UDC_NCT_EP_RAM_MULTIPLIER				(2U)
+#define UDC_NCT_EP_RAM_MULTIPLIER		(2U)
 
 struct udc_nct_config {
 	struct usbd_reg *base;
@@ -162,7 +142,6 @@ struct udc_nct_data {
 	bool cep_ram_ready;
 	uint8_t in_batch_buf[EP_MAX_PKT_SIZE];
 	struct udc_nct_ep_data ep_data[NUM_OF_EP_MAX];
-	struct k_spinlock dma_lock;
 	struct k_spinlock state_lock;
 };
 
@@ -245,11 +224,6 @@ static void udc_nct_reset_ep_ram_state(const struct device *dev)
 	}
 }
 
-static inline const struct device *nct_udc_device_get(void)
-{
-	return DEVICE_DT_INST_GET(0);
-}
-
 static inline bool usbd_ep_is_enabled(uint8_t ep_idx)
 {
 	if (ep_idx == 0U) {
@@ -274,11 +248,6 @@ static inline void usbd_set_ep_buf_addr(uint32_t ep, uint32_t base, uint32_t len
 		USBD->EP[ep - 1].USBD_EPBUFEND = base + len - 1ul;
 	}
 }
-
-#define RUN_AUTO_VALIDATE_MODE 		0
-#define RUN_MANUAL_VALIDATE_MODE 	1
-#define RUN_FLY_MODE 				2
-#define RUN_BULK_IN_MODE	 		RUN_AUTO_VALIDATE_MODE
 
 static inline void usbd_config_ep(uint32_t ep, uint32_t ep_type, uint32_t ep_dir)
 {
@@ -327,7 +296,6 @@ static inline int usbd_write_ep(uint8_t ep_idx, const uint8_t *data, uint32_t le
 		return -EINVAL;
 	}
 
-#if (RUN_BULK_IN_MODE == RUN_AUTO_VALIDATE_MODE)
 	/*
 	 * MODE was previously written as the reserved value 11b, which the
 	 * controller treats as Auto-Validate mode. Write Auto-Validate mode
@@ -338,36 +306,9 @@ static inline int usbd_write_ep(uint8_t ep_idx, const uint8_t *data, uint32_t le
 
 	USBD->EP[ep_idx - 1].USBD_EPRSPCTL = 0;
 
-	#if defined(UDC_NCT_DMA_TX_ENABLE)
-    const struct device *dev = nct_udc_device_get();
-    struct udc_nct_data *priv = udc_get_private(dev);
-    k_spinlock_key_t key = k_spin_lock(&priv->dma_lock);
-
-	/* Wait for any previous DMA to complete before starting new transfer */
-	while (USBD->USBD_DMACTL & BIT(NCT_USBD_DMACTL_DMAEN)) {
-		/* This should be fast, just checking if previous DMA is done */
-	}
-
-	/* Configure DMA to transfer data from RAM to FIFO */
-	USBD->USBD_DMAADDR = (uint32_t)data;
-	USBD->USBD_DMACNT = len;
-	
-	/* Trigger DMA read transfer (hardware will copy len bytes from data to FIFO) */
-	USBD->USBD_DMACTL = BIT(NCT_USBD_DMACTL_DMAEN) | BIT(NCT_USBD_DMACTL_SVINEP) | BIT(NCT_USBD_DMACTL_DMARD) | (ep_idx & 0x0FU);
-
-	/* Wait for DMA to complete (DMAEN will be cleared by hardware automatically) */
-	while (USBD->USBD_DMACTL & BIT(NCT_USBD_DMACTL_DMAEN)) {
-		/* Busy-wait for DMA completion */
-	}
-
-	k_spin_unlock(&priv->dma_lock, key);
-
-	#else	
 	for (uint32_t i = 0; i < len; i++) {
 		M8(&USBD->EP[ep_idx - 1].USBD_EPDAT_BYTE) = data[i];
 	}
-
-	#endif
 
 	/* In auto mode, mode bits must be set for both short and full-MPS transfers. */
 	if ((mps != 0U) && ((len % mps) != 0U)) {
@@ -375,68 +316,6 @@ static inline int usbd_write_ep(uint8_t ep_idx, const uint8_t *data, uint32_t le
 	}
 
 	USBD->EP[ep_idx - 1].USBD_EPRSPCTL = rspctl;
-
-#elif (RUN_BULK_IN_MODE == RUN_MANUAL_VALIDATE_MODE)
-	/*
-	 * In manual mode, avoid EPRSPCTL read-modify-write.
-	 * TOGGLE (bit3) may have write side effects on this controller, so
-	 * program only the required response bits explicitly per transfer.
-	 */
-	uint32_t rspctl = FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK, UDC_NCT_EPRSPCTL_MODE_MANUAL);
-
-	/* Performance measurement: start timing */
-	int64_t start_time = k_uptime_ticks();
-
-	#if defined(UDC_NCT_DMA_TX_ENABLE)
-    const struct device *dev = nct_udc_device_get();
-    struct udc_nct_data *priv = udc_get_private(dev);
-    k_spinlock_key_t key = k_spin_lock(&priv->dma_lock);
-
-	/* Wait for any previous DMA to complete before starting new transfer */
-	while (USBD->USBD_DMACTL & BIT(NCT_USBD_DMACTL_DMAEN)) {
-		/* This should be fast, just checking if previous DMA is done */
-	}
-
-	/* Configure DMA to transfer data from RAM to FIFO */
-	USBD->USBD_DMAADDR = (uint32_t)data;
-	USBD->USBD_DMACNT = len;
-	
-	/* Trigger DMA transfer (hardware will copy len bytes from data to FIFO) */
-	USBD->USBD_DMACTL = BIT(NCT_USBD_DMACTL_DMAEN) | BIT(NCT_USBD_DMACTL_SVINEP) | BIT(NCT_USBD_DMACTL_DMARD) | (ep_idx & 0x0FU);
-
-	/* Wait for DMA to complete (DMAEN will be cleared by hardware automatically) */
-	while (USBD->USBD_DMACTL & BIT(NCT_USBD_DMACTL_DMAEN)) {
-		/* Busy-wait for DMA completion */
-	}
-
-	k_spin_unlock(&priv->dma_lock, key);
-
-	int64_t end_time = k_uptime_ticks();
-	int64_t dma_time_us = k_ticks_to_us_near64(end_time - start_time);
-	LOG_INF("DMA transfer: len=%u bytes, time=%lld us (%.3f us/byte)", 
-		len, dma_time_us, (double)dma_time_us / (double)len);
-
-	#else	
-	for (uint32_t i = 0; i < len; i++) {
-		M8(&USBD->EP[ep_idx - 1].USBD_EPDAT_BYTE) = data[i];
-	}
-
-	int64_t end_time = k_uptime_ticks();
-	int64_t pio_time_us = k_ticks_to_us_near64(end_time - start_time);
-	LOG_INF("PIO transfer:  len=%u bytes, time=%lld us (%.3f us/byte)", 
-		len, pio_time_us, (double)pio_time_us / (double)len);
-	#endif
-
-	if (len % USBD->EP[ep_idx - 1].USBD_EPMPS) {
-		rspctl |= BIT(NCT_USBD_EPRSPCTL_SHORTTXEN);
-	}
-
-	USBD->EP[ep_idx - 1].USBD_EPRSPCTL = rspctl;	
-	USBD->EP[ep_idx - 1].USBD_EPTXCNT = len;
-
-#elif (RUN_BULK_IN_MODE == RUN_FLY_MODE)
-	/* Only supported when every data payload equals MPS */
-#endif
 
 	return 0;
 }
@@ -462,42 +341,10 @@ static inline int usbd_read_ep(uint8_t ep_hw, struct net_buf *buf, uint32_t len)
 		return -EOVERFLOW;
 	}
 
-	#if defined(UDC_NCT_DMA_RX_ENABLE)
-	const struct device *dev = nct_udc_device_get();
-	struct udc_nct_data *priv = udc_get_private(dev);
-	k_spinlock_key_t key = k_spin_lock(&priv->dma_lock);
-
-	while (USBD->USBD_DMACTL & BIT(NCT_USBD_DMACTL_DMAEN)) {
-		/* wait until DMA is ready (previous transfer is done) */
-	}
-
-	USBD->USBD_DMAADDR = (uint32_t)buf->data;
-	USBD->USBD_DMACNT = len;
-
-	/*
-	 * For bulk OUT receive, data flows from the USB buffer into system RAM.
-	 * Per the datasheet definitions, RX must keep both control bits cleared:
-	 * DMARD=0 selects DMA write (USB buffer -> RAM) and SVINEP=0 selects the
-	 * OUT side of the endpoint. Like the vendor HSUSBD example, DMACTL.EPNUM
-	 * uses the USB endpoint number (EPA = 1), not the EP[] array index.
-	 */
-
-
-	/* Trigger DMA write transfer (hardware will copy len bytes from FIFO to buffer) */
-	USBD->USBD_DMACTL = (ep_hw & 0x0FU) | BIT(NCT_USBD_DMACTL_DMAEN);
-
-	while (USBD->USBD_DMACTL & BIT(NCT_USBD_DMACTL_DMAEN)) {
-		/* Busy-wait for DMA completion */
-	}
-
-	net_buf_add(buf, len);
-	k_spin_unlock(&priv->dma_lock, key);
-	#else
 	for (uint32_t i = 0U; i < len; i++) {
 		net_buf_add_u8(buf, USBD->EP[ep_hw].USBD_EPDAT_BYTE);
 	}
 
-	#endif
 	return 0;
 }
 
@@ -771,6 +618,7 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 
 	LOG_DBG("EP 0x%02x IN: write_ep len=%u pkts=%u", ep, tx_len, (uint32_t)tx_pkts);
 	int ret = usbd_write_ep(ep_idx, tx_data, tx_len);
+
 	if (ret < 0) {
 		LOG_ERR("EP 0x%02x IN: write_ep failed %d", ep, ret);
 		priv->ep_data[ep_idx].in_batch_pkts = 0U;
@@ -1121,78 +969,38 @@ static void udc_nct_cep_isr(const struct device *dev)
 	}
 }
 
-/**
- * @brief  USBD_SetEpBufAddr, Set Endpoint buffer address
- * @param[in]  u32Ep      Endpoint Number
- * @param[in]  u32Base    Buffer Start Address
- * @param[in]  u32Len     Buffer length
- * @retval None.
- */
-__STATIC_INLINE void USBD_SetEpBufAddr(uint32_t u32Ep, uint32_t u32Base, uint32_t u32Len)
-{
-    if (u32Ep == CEP)
-    {
-        USBD->USBD_CEPBUFSTART = u32Base;
-        USBD->USBD_CEPBUFEND   = u32Base + u32Len - 1ul;
-    }
-    else
-    {
-        USBD->EP[u32Ep].USBD_EPBUFSTART = u32Base;
-        USBD->EP[u32Ep].USBD_EPBUFEND = u32Base + u32Len - 1ul;
-    }
-}
-
-
-
-static void InitForHighSpeed(void)
-{
-    /* Control endpoint */
-    USBD_SetEpBufAddr(CEP, CEP_BUF_BASE, CEP_MAX_PKT_SIZE);
-}
-
-/* static */ void InitForFullSpeed(void)
-{
-	InitForHighSpeed();
-}
-
 static void udc_nct_isr(const struct device *dev)
 {
-	volatile uint32_t IrqStL, IrqSt;
+	volatile uint32_t gintsts, busintsts;
 	struct udc_nct_ctrl_evt evt = { 0 };
 	struct udc_nct_data *priv = udc_get_private(dev);
 	k_spinlock_key_t state_key;
 
 	/* get interrupt status */
-	IrqStL = USBD->USBD_GINTSTS & USBD->USBD_GINTEN;
+	gintsts = USBD->USBD_GINTSTS & USBD->USBD_GINTEN;
 	/* Avoid log flood in ISR hot path; enable only for focused debugging. */
 	LOG_DBG("isr: GINTSTS=0x%08x GINTEN=0x%08x", USBD->USBD_GINTSTS, USBD->USBD_GINTEN);
-	if (!IrqStL) {
+	if (!gintsts) {
 		return;
 	}
 
 	state_key = k_spin_lock(&priv->state_lock);
 
-	bool enabled = udc_is_enabled(dev);	
+	bool enabled = udc_is_enabled(dev);
 
 	/* USB interrupt */
-	if (IS_BIT_SET(IrqStL, NCT_USBD_GINTSTS_USBIF)) {
+	if (IS_BIT_SET(gintsts, NCT_USBD_GINTSTS_USBIF)) {
 		/* Bus Status */
-		IrqSt = USBD->USBD_BUSINTSTS & USBD->USBD_BUSINTEN;
-#if defined(DBG_USBD_IRQ)		
-		LOG_DBG("isr: BUSINTSTS=0x%08x BUSINTEN=0x%08x", IrqSt, USBD->USBD_BUSINTEN);
-#endif
+		busintsts = USBD->USBD_BUSINTSTS & USBD->USBD_BUSINTEN;
 
 		/* SOF */
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_SOFIF)) {
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_SOFIF)) {
 			/* Clear Bus interrupt flag */
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_SOFIF);
 		}
 
 		/* Reset */
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_RSTIF)) {
-#if defined(DBG_USBD_IRQ)					
-			LOG_DBG("reset_isr");
-#endif
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_RSTIF)) {
 			evt.type = CTRL_EVT_RESET;
 			(void)udc_nct_ctrl_post(dev, &evt);
 
@@ -1202,7 +1010,7 @@ static void udc_nct_isr(const struct device *dev)
 			return;
 		}
 
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_RESUMEIF)) {
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_RESUMEIF)) {
 			if (enabled) {
 				udc_submit_event(dev, UDC_EVT_RESUME, 0);
 			}
@@ -1214,7 +1022,7 @@ static void udc_nct_isr(const struct device *dev)
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_RESUMEIF);
 		}
 
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_SUSPENDIF)) {
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_SUSPENDIF)) {
 			if (enabled) {
 				udc_submit_event(dev, UDC_EVT_SUSPEND, 0);
 			}
@@ -1224,19 +1032,19 @@ static void udc_nct_isr(const struct device *dev)
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_SUSPENDIF);
 		}
 
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_HISPDIF)) {
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_HISPDIF)) {
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_HISPDIF);
 		}
 
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_DMADONEIF)) {
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_DMADONEIF)) {
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_DMADONEIF);
-        }
+		}
 
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_PHYCLKVLDIF)) {
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_PHYCLKVLDIF)) {
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_PHYCLKVLDIF);
 		}
 
-		if (IS_BIT_SET(IrqSt, NCT_USBD_BUSINTSTS_VBUSDETIF)) {
+		if (IS_BIT_SET(busintsts, NCT_USBD_BUSINTSTS_VBUSDETIF)) {
 			/* Handle cable plug/unplug transition and clear latch. */
 			if (!IS_BIT_SET(USBD->USBD_PHYCTL, NCT_USBD_PHYCTL_VBUSDET)) {
 				USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_DPPUEN);
@@ -1251,12 +1059,12 @@ static void udc_nct_isr(const struct device *dev)
 		}
 	}
 
-	if (IS_BIT_SET(IrqStL, NCT_USBD_GINTSTS_CEPIF)) {
+	if (IS_BIT_SET(gintsts, NCT_USBD_GINTSTS_CEPIF)) {
 		udc_nct_cep_isr(dev);
 	}
 
 	for (uint8_t ep_hw = NCT_EP_HW_FIRST; ep_hw <= NCT_EP_HW_LAST; ep_hw++) {
-		if (!IS_BIT_SET(IrqStL, (NCT_USBD_GINTSTS_EPAIF + ep_hw))) {
+		if (!IS_BIT_SET(gintsts, (NCT_USBD_GINTSTS_EPAIF + ep_hw))) {
 			continue;
 		}
 
@@ -1281,10 +1089,6 @@ static void udc_nct_isr(const struct device *dev)
 			LOG_DBG("EP%d OUT IRQ: raw=0x%08x en=0x%08x irq=0x%08x", ep_hw,
 				epintsts_raw, USBD->EP[ep_hw].USBD_EPINTEN, irq_ep);
 		}
-
-#if defined(DBG_USBD_IRQ)		
-		LOG_DBG("EP%d%s IRQ: raw=0x%08x en=0x%08x irq=0x%08x", ep_hw, in ? " IN" : " OUT", epintsts_raw, USBD->EP[ep_hw].USBD_EPINTEN, irq_ep);
-#endif
 
 		if (in && priv->ep_data[ep_hw + 1U].type == USBD_EP_CFG_TYPE_ISO) {
 			int err;
@@ -1322,18 +1126,7 @@ static void udc_nct_isr(const struct device *dev)
 		if (in) {
 			uint32_t remaining = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
 
-#if defined(DBG_USBD_IRQ)
-			uint32_t ctl = USBD->EP[ep_hw].USBD_EPRSPCTL;
-			LOG_DBG("EP%d IN: INTKIF with %u bytes remaining, EPRSPCTL=0x%08x",
-				ep_hw, remaining, ctl);
-#endif
-
-
 			if (remaining > 0) {
-#if defined(DBG_USBD_IRQ)
-				LOG_DBG("EP%d IN: partial done, remaining=%u, re-arm INTKIEN",
-					ep_hw, remaining);
-#endif
 				USBD->EP[ep_hw].USBD_EPINTSTS = BIT(NCT_USBD_EPINTSTS_INTKIF) |
 							BIT(NCT_USBD_EPINTSTS_TXPKIF) |
 							BIT(NCT_USBD_EPINTSTS_SHORTTXIF);
@@ -1353,6 +1146,7 @@ static void udc_nct_isr(const struct device *dev)
 			 */
 			uint8_t ep_idx = ep_hw + 1U;
 			uint16_t done_pkts = priv->ep_data[ep_idx].in_batch_pkts;
+
 			if (done_pkts == 0U) {
 				/*
 				 * No software request is associated with this INTKIF anymore
@@ -1371,7 +1165,8 @@ static void udc_nct_isr(const struct device *dev)
 				if (buf == NULL) {
 					LOG_WRN("EP%d IN completion: queue underrun (%u/%u), disable INTKIEN",
 						ep_hw, (uint32_t)i + 1U, (uint32_t)done_pkts);
-					USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_INTKIEN);
+					USBD->EP[ep_hw].USBD_EPINTEN &=
+						~BIT(NCT_USBD_EPINTEN_INTKIEN);
 					break;
 				}
 
@@ -1393,7 +1188,8 @@ static void udc_nct_isr(const struct device *dev)
 			 * is no data (would starve the UDC thread).
 			 */
 			if (in) {
-LOG_DBG("EP%d IN IRQ: no buffer, disable INT to avoid ISR flood", ep_hw);
+				LOG_DBG("EP%d IN IRQ: no buffer, disable INT to avoid ISR flood",
+					ep_hw);
 				USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_INTKIEN);
 			}
 			continue;
@@ -1438,10 +1234,6 @@ LOG_DBG("EP%d IN IRQ: no buffer, disable INT to avoid ISR flood", ep_hw);
 			 * FIFO empty: all packets for this transfer have been ACKed by host.
 			 * Disable INTKIEN so host IN polling does not re-fire ISR.
 			 */
-#if defined(DBG_USBD_IRQ)		
-			LOG_DBG("EP%d IN: all sent (FIFO empty), disabling INTKIEN, ep_addr=0x%02x",
-				ep_hw, ep_addr);
-#endif
 			USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_INTKIEN);
 		}
 
@@ -1451,8 +1243,6 @@ LOG_DBG("EP%d IN IRQ: no buffer, disable INT to avoid ISR flood", ep_hw);
 
 	k_spin_unlock(&priv->state_lock, state_key);
 }
-
-
 
 static void udc_nct_process_ep_queue(const struct device *dev,
 				     struct udc_ep_config *cfg)
@@ -1689,16 +1479,13 @@ static int udc_nct_ep_enable(const struct device *dev,
 		return 0;
 	}
 
-	uint32_t buf_size;	
-#if (UDC_NCT_EP_RAM_ALLOC_STRATEGY == UDC_NCT_EP_RAM_ALLOC_AVG_BY_COUNT)
-	buf_size = (USB_RAM_SIZE - CEP_MAX_PKT_SIZE) / UDC_NCT_EP_RAM_AVG_NON_CTRL_EP_COUNT;
-#else
+	uint32_t buf_size;
+
 	if (is_in) {
 		buf_size = mps * UDC_NCT_EP_RAM_MULTIPLIER;
 	} else {
 		buf_size = mps;
 	}
-#endif
 
 	if (buf_size < mps) {
 		LOG_ERR("EP 0x%02x: buf_size %u < mps %u", ep, buf_size, mps);
@@ -1875,7 +1662,7 @@ static int udc_nct_disable(const struct device *dev)
 {
 	LOG_DBG("Disable device %p", dev);
 	irq_disable(DT_INST_IRQN(0));
-	
+
 	USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_PHYEN);
 	USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_DPPUEN);
 
@@ -1886,14 +1673,14 @@ static int udc_nct_disable(const struct device *dev)
 static int udc_nct_init(const struct device *dev)
 {
 	/* Init endpoint for Control Pipe */
-	if (udc_ep_enable_internal(dev, 
-			USB_CONTROL_EP_OUT, USB_EP_TYPE_CONTROL, CEP_MAX_PKT_SIZE, 0)) {
+	if (udc_ep_enable_internal(dev, USB_CONTROL_EP_OUT, USB_EP_TYPE_CONTROL,
+				   CEP_MAX_PKT_SIZE, 0)) {
 		LOG_ERR("Failed to enable control endpoint OUT");
 		return -EIO;
 	}
 
-	if (udc_ep_enable_internal(dev, 
-			USB_CONTROL_EP_IN, USB_EP_TYPE_CONTROL, CEP_MAX_PKT_SIZE, 0)) {
+	if (udc_ep_enable_internal(dev, USB_CONTROL_EP_IN, USB_EP_TYPE_CONTROL,
+				   CEP_MAX_PKT_SIZE, 0)) {
 		LOG_ERR("Failed to enable control endpoint IN");
 		return -EIO;
 	}
@@ -1966,7 +1753,7 @@ static int udc_nct_driver_preinit(const struct device *dev)
 	data->caps.out_ack = false;
 	data->caps.addr_before_status = false;
 	data->caps.mps0 = UDC_MPS0_64;	/* control pipe max packet size */
-	
+
 	/*
 	 * Non-control endpoints support a maximum packet size up to 1024
 	 * bytes (EPMPS[10:0]); report the USB specification limit per speed.
@@ -1980,6 +1767,7 @@ static int udc_nct_driver_preinit(const struct device *dev)
 
 	/* Init OUT endpoint configurations and register with UDC core */
 	int i;
+
 	for (i = 0; i < config->num_bidir_endpoints; i++) {
 		config->ep_cfg_out[i].caps.out = 1;
 		if (i == 0) {
@@ -2071,62 +1859,47 @@ static const struct udc_api udc_nct_api = {
 };
 
 /* Device definition macro */
-#define UDC_NCT_DEVICE_DEFINE(n)					\
-	PINCTRL_DT_INST_DEFINE(n);					\
-									\
-	K_THREAD_STACK_DEFINE(udc_nct_stack_##n,			\
-			CONFIG_UDC_NCT_THREAD_STACK_SIZE);	\
-									\
-	static void udc_nct_thread_##n(void *dev, void *arg1,	\
-					 void *arg2)			\
-	{								\
-		udc_nct_thread_handler(dev);			\
-	}								\
-									\
-	static void udc_nct_make_thread_##n(const struct device *dev) \
-	{								\
-		struct udc_nct_data *priv = udc_get_private(dev);	\
-									\
-		k_thread_create(&priv->thread_data,			\
-				udc_nct_stack_##n,			\
-				K_THREAD_STACK_SIZEOF(			\
-					udc_nct_stack_##n),		\
-				udc_nct_thread_##n,			\
-				(void *)dev, NULL, NULL,		\
-				K_PRIO_COOP(8),				\
-				K_ESSENTIAL,				\
-				K_NO_WAIT);				\
-		k_thread_name_set(&priv->thread_data, dev->name);	\
-	}								\
-									\
-	static struct udc_ep_config					\
-		ep_cfg_out_##n[DT_INST_PROP(n, num_bidir_endpoints)]; \
-	static struct udc_ep_config					\
-		ep_cfg_in_##n[DT_INST_PROP(n, num_bidir_endpoints)];  \
-									\
-	static const struct udc_nct_config udc_nct_config_##n = { \
-		.ep_cfg_out = ep_cfg_out_##n,				\
-		.ep_cfg_in = ep_cfg_in_##n,				\
-		.pincfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),		\
-		.make_thread = udc_nct_make_thread_##n,			\
-		.num_bidir_endpoints = DT_INST_PROP(n, 		\
-						num_bidir_endpoints), \
-		.speed_idx = DT_INST_ENUM_IDX_OR(n, maximum_speed, 1),	\
-	};								\
-									\
-	static struct udc_nct_data udc_priv_##n = {		\
-	};								\
-									\
-	static struct udc_data udc_data_##n = {				\
-		.mutex = Z_MUTEX_INITIALIZER(udc_data_##n.mutex),	\
-		.priv = &udc_priv_##n,					\
-	};								\
-									\
-	DEVICE_DT_INST_DEFINE(n, udc_nct_driver_preinit, NULL,	\
-			      &udc_data_##n,				\
-			      &udc_nct_config_##n,			\
-			      POST_KERNEL,				\
-			      CONFIG_KERNEL_INIT_PRIORITY_DEVICE,	\
-			      &udc_nct_api);
+#define UDC_NCT_DEVICE_DEFINE(n)                                                                   \
+	PINCTRL_DT_INST_DEFINE(n);                                                                 \
+                                                                                                   \
+	K_THREAD_STACK_DEFINE(udc_nct_stack_##n, CONFIG_UDC_NCT_THREAD_STACK_SIZE);                \
+                                                                                                   \
+	static void udc_nct_thread_##n(void *dev, void *arg1, void *arg2)                          \
+	{                                                                                          \
+		udc_nct_thread_handler(dev);                                                       \
+	}                                                                                          \
+                                                                                                   \
+	static void udc_nct_make_thread_##n(const struct device *dev)                              \
+	{                                                                                          \
+		struct udc_nct_data *priv = udc_get_private(dev);                                  \
+                                                                                                   \
+		k_thread_create(&priv->thread_data, udc_nct_stack_##n,                             \
+				K_THREAD_STACK_SIZEOF(udc_nct_stack_##n), udc_nct_thread_##n,      \
+				(void *)dev, NULL, NULL, K_PRIO_COOP(8), K_ESSENTIAL, K_NO_WAIT);  \
+		k_thread_name_set(&priv->thread_data, dev->name);                                  \
+	}                                                                                          \
+                                                                                                   \
+	static struct udc_ep_config ep_cfg_out_##n[DT_INST_PROP(n, num_bidir_endpoints)];          \
+	static struct udc_ep_config ep_cfg_in_##n[DT_INST_PROP(n, num_bidir_endpoints)];           \
+                                                                                                   \
+	static const struct udc_nct_config udc_nct_config_##n = {                                  \
+		.ep_cfg_out = ep_cfg_out_##n,                                                      \
+		.ep_cfg_in = ep_cfg_in_##n,                                                        \
+		.pincfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),                                       \
+		.make_thread = udc_nct_make_thread_##n,                                            \
+		.num_bidir_endpoints = DT_INST_PROP(n, num_bidir_endpoints),                       \
+		.speed_idx = DT_INST_ENUM_IDX_OR(n, maximum_speed, 1),                             \
+	};                                                                                         \
+                                                                                                   \
+	static struct udc_nct_data udc_priv_##n = {};                                              \
+                                                                                                   \
+	static struct udc_data udc_data_##n = {                                                    \
+		.mutex = Z_MUTEX_INITIALIZER(udc_data_##n.mutex),                                  \
+		.priv = &udc_priv_##n,                                                             \
+	};                                                                                         \
+                                                                                                   \
+	DEVICE_DT_INST_DEFINE(n, udc_nct_driver_preinit, NULL, &udc_data_##n,                      \
+			      &udc_nct_config_##n, POST_KERNEL,                                    \
+			      CONFIG_KERNEL_INIT_PRIORITY_DEVICE, &udc_nct_api);
 
 DT_INST_FOREACH_STATUS_OKAY(UDC_NCT_DEVICE_DEFINE)
