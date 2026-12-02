@@ -403,6 +403,42 @@ static inline void usbd_setup_control_pipe(void)
 			      BIT(NCT_USBD_CEPINTEN_STSDONEIEN);
 }
 
+/*
+ * Read one received packet into the queued OUT request. A bulk or interrupt
+ * request is completed on a short packet or when it cannot take another full
+ * packet, an isochronous request is completed on every packet.
+ */
+static int udc_nct_handle_out_pkt(const struct device *dev, uint8_t ep_addr,
+				  uint32_t len)
+{
+	struct udc_nct_data *priv = udc_get_private(dev);
+	uint8_t ep_idx = USB_EP_GET_IDX(ep_addr);
+	uint16_t mps = priv->ep_data[ep_idx].mps;
+	struct net_buf *buf;
+	int err;
+
+	buf = nct_buf_peek(dev, ep_addr);
+	if (buf == NULL) {
+		return -ENOBUFS;
+	}
+
+	err = usbd_read_ep(ep_idx - 1U, buf, len);
+	if (err != 0) {
+		/* Drop the packet that does not fit, or the FIFO stays stuck. */
+		usbd_flush_ep(ep_idx - 1U);
+	} else if (priv->ep_data[ep_idx].type != USBD_EP_CFG_TYPE_ISO &&
+		   len == mps && net_buf_tailroom(buf) >= mps) {
+		nct_ep_set_busy(dev, ep_addr, true);
+		return 0;
+	}
+
+	buf = nct_buf_get(dev, ep_addr);
+	nct_ep_set_busy(dev, ep_addr, false);
+	udc_submit_ep_event(dev, buf, err);
+
+	return err;
+}
+
 static void udc_nct_resume_pending_out(const struct device *dev, uint8_t ep_addr)
 {
 	uint8_t ep_hw = USB_EP_GET_IDX(ep_addr) - 1U;
@@ -424,25 +460,12 @@ static void udc_nct_resume_pending_out(const struct device *dev, uint8_t ep_addr
 
 	while (true) {
 		uint32_t pending_len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
-		struct net_buf *buf;
 
 		if (pending_len == 0U) {
 			break;
 		}
 
-		buf = nct_buf_get(dev, ep_addr);
-		if (buf == NULL) {
-			break;
-		}
-
-		err = usbd_read_ep(ep_hw, buf, pending_len);
-		if (err != 0) {
-			/* Drop the packet that does not fit, or the FIFO stays stuck. */
-			usbd_flush_ep(ep_hw);
-		}
-
-		nct_ep_set_busy(dev, ep_addr, false);
-		udc_submit_ep_event(dev, buf, err);
+		err = udc_nct_handle_out_pkt(dev, ep_addr, pending_len);
 		if (err != 0) {
 			break;
 		}
@@ -1228,68 +1251,28 @@ static void udc_nct_isr(const struct device *dev)
 			continue;
 		}
 
-		buf = nct_buf_get(dev, ep_addr);
-		if (buf == NULL) {
-			/*
-			 * No buffer queued for this endpoint yet.
-			 * Keep busy state unchanged; software layer (thread queue pump
-			 * or next enqueue) will re-kick when buffer becomes available.
-			 * For IN endpoints, disable the interrupt to prevent the host's
-			 * IN token from re-firing this ISR every poll cycle while there
-			 * is no data (would starve the UDC thread).
-			 */
-			if (in) {
-				LOG_DBG("EP%d IN IRQ: no buffer, disable INT to avoid ISR flood",
-					ep_hw);
-				USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_INTKIEN);
-			}
+		uint32_t len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
+		int err;
+
+		/* A bulk zero length packet is reported by SHORTRXIF only. */
+		if (len == 0U && priv->ep_data[ep_hw + 1U].type != USBD_EP_CFG_TYPE_ISO &&
+		    !IS_BIT_SET(epintsts_raw, NCT_USBD_EPINTSTS_SHORTRXIF)) {
 			continue;
 		}
 
-		if (!in) {
-			uint32_t len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
-			int err;
-
-			err = usbd_read_ep(ep_hw, buf, len);
-			if (err != 0) {
-				/* Drop the packet that does not fit, or the FIFO stays stuck. */
-				usbd_flush_ep(ep_hw);
+		/*
+		 * Without a queued buffer the packet stays in the packet buffer,
+		 * the next enqueue resumes it.
+		 */
+		err = udc_nct_handle_out_pkt(dev, ep_addr, len);
+		while (err == 0) {
+			len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
+			if (len == 0U) {
+				break;
 			}
 
-			nct_ep_set_busy(dev, ep_addr, false);
-			udc_submit_ep_event(dev, buf, err);
-
-			while (err == 0) {
-				uint32_t pending_len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
-
-				if (pending_len == 0U) {
-					break;
-				}
-
-				buf = nct_buf_get(dev, ep_addr);
-				if (buf == NULL) {
-					break;
-				}
-
-				err = usbd_read_ep(ep_hw, buf, pending_len);
-				if (err != 0) {
-					usbd_flush_ep(ep_hw);
-				}
-
-				udc_submit_ep_event(dev, buf, err);
-			}
-
-			continue;
-		} else {
-			/*
-			 * FIFO empty: all packets for this transfer have been ACKed by host.
-			 * Disable INTKIEN so host IN polling does not re-fire ISR.
-			 */
-			USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_INTKIEN);
+			err = udc_nct_handle_out_pkt(dev, ep_addr, len);
 		}
-
-		nct_ep_set_busy(dev, ep_addr, false);
-		udc_submit_ep_event(dev, buf, 0);
 	}
 
 	k_spin_unlock(&priv->state_lock, state_key);
