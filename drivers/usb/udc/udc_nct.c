@@ -324,7 +324,9 @@ static inline int usbd_write_ep(uint8_t ep_idx, const uint8_t *data, uint32_t le
 	}
 
 	/* In auto mode, mode bits must be set for both short and full-MPS transfers. */
-	if ((mps != 0U) && ((len % mps) != 0U)) {
+	if (len == 0U) {
+		rspctl |= BIT(NCT_USBD_EPRSPCTL_ZEROLEN);
+	} else if ((mps != 0U) && ((len % mps) != 0U)) {
 		rspctl |= BIT(NCT_USBD_EPRSPCTL_SHORTTXEN);
 	}
 
@@ -640,6 +642,15 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 		}
 	}
 
+	/*
+	 * IN completion is keyed off TXPKIF (data packet transmitted), not
+	 * INTKIF, which is only set by the next IN token from the host. Clear
+	 * stale flags before loading, a packet can be sent while loading.
+	 */
+	USBD->EP[ep_idx - 1].USBD_EPINTSTS = BIT(NCT_USBD_EPINTSTS_INTKIF) |
+					 BIT(NCT_USBD_EPINTSTS_TXPKIF) |
+					 BIT(NCT_USBD_EPINTSTS_SHORTTXIF);
+
 	LOG_DBG("EP 0x%02x IN: write_ep len=%u pkts=%u", ep, tx_len, (uint32_t)tx_pkts);
 	int ret = usbd_write_ep(ep_idx, tx_data, tx_len);
 
@@ -653,15 +664,8 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 	priv->ep_data[ep_idx].in_batch_pkts = tx_pkts;
 
 	nct_ep_set_busy(dev, ep, true);
-	/*
-	 * IN completion must be keyed off INTKIF (host IN token/data handshake),
-	 * not BUFEMPTYIF (FIFO condition), to avoid premature completion.
-	 */
-	USBD->EP[ep_idx - 1].USBD_EPINTSTS = BIT(NCT_USBD_EPINTSTS_INTKIF) |
-					 BIT(NCT_USBD_EPINTSTS_TXPKIF) |
-					 BIT(NCT_USBD_EPINTSTS_SHORTTXIF);
-	USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_INTKIEN);
-	LOG_DBG("EP 0x%02x IN: armed INTKIEN, busy=true, EPINTEN=0x%02x", ep,
+	USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_TXPKIEN);
+	LOG_DBG("EP 0x%02x IN: armed TXPKIEN, busy=true, EPINTEN=0x%02x", ep,
 		USBD->EP[ep_idx - 1].USBD_EPINTEN);
 
 	return 0;
@@ -1159,26 +1163,22 @@ static void udc_nct_isr(const struct device *dev)
 		}
 
 		/*
-		 * For bulk IN: INTKIF fires once per ACKed packet, not once per
-		 * complete transfer. If FIFO still has data, more packets remain.
-		 * Re-arm INTKIEN without popping the buffer so the transfer continues.
+		 * For bulk and interrupt IN, TXPKIF is set once per transmitted
+		 * packet. If the packet buffer still holds data, more packets
+		 * remain, keep TXPKIEN enabled so the transfer continues.
 		 */
 		if (in) {
 			uint32_t remaining = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
 
 			if (remaining > 0) {
-				USBD->EP[ep_hw].USBD_EPINTSTS = BIT(NCT_USBD_EPINTSTS_INTKIF) |
-							BIT(NCT_USBD_EPINTSTS_TXPKIF) |
-							BIT(NCT_USBD_EPINTSTS_SHORTTXIF);
-				USBD->EP[ep_hw].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_INTKIEN);
 				continue;
 			}
 
 			/*
-			 * INTKIF with empty endpoint FIFO means current HW transfer is done.
-			 * Stop INTK IRQ here; next kick will re-enable when new TX is queued.
+			 * The packet buffer is empty, the loaded data has been sent.
+			 * The next kick enables TXPKIEN again.
 			 */
-			USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_INTKIEN);
+			USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_TXPKIEN);
 
 			/*
 			 * Batch-complete as many queued IN requests as were aggregated into
@@ -1189,13 +1189,11 @@ static void udc_nct_isr(const struct device *dev)
 
 			if (done_pkts == 0U) {
 				/*
-				 * No software request is associated with this INTKIF anymore
-				 * (for example queue was purged/cancelled). Treat as spurious
-				 * completion and stop IN-token IRQ storm until next kick.
+				 * No software request is associated with this TXPKIF anymore
+				 * (for example queue was purged/cancelled), treat it as a
+				 * spurious completion.
 				 */
-				LOG_DBG("EP%d IN completion without queued batch, disable INTKIEN",
-					ep_hw);
-				USBD->EP[ep_hw].USBD_EPINTEN &= ~BIT(NCT_USBD_EPINTEN_INTKIEN);
+				LOG_DBG("EP%d IN completion without queued batch", ep_hw);
 				continue;
 			}
 
@@ -1218,10 +1216,8 @@ static void udc_nct_isr(const struct device *dev)
 			for (uint16_t i = 0U; i < done_pkts; i++) {
 				buf = nct_buf_get(dev, ep_addr);
 				if (buf == NULL) {
-					LOG_WRN("EP%d IN completion: queue underrun (%u/%u), disable INTKIEN",
+					LOG_WRN("EP%d IN completion: queue underrun (%u/%u)",
 						ep_hw, (uint32_t)i + 1U, (uint32_t)done_pkts);
-					USBD->EP[ep_hw].USBD_EPINTEN &=
-						~BIT(NCT_USBD_EPINTEN_INTKIEN);
 					break;
 				}
 
