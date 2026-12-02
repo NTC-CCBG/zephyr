@@ -17,6 +17,7 @@
 #include <zephyr/drivers/usb/udc.h>
 #include <zephyr/usb/usb_ch9.h>
 #include <zephyr/drivers/pinctrl.h>
+#include <zephyr/sys/util.h>
 #include <soc.h>
 
 #include <zephyr/logging/log.h>
@@ -24,8 +25,8 @@ LOG_MODULE_REGISTER(udc_nct, CONFIG_UDC_DRIVER_LOG_LEVEL);
 
 #define DT_DRV_COMPAT nuvoton_nct_usbd
 
-/* Timeout for USB PHY clock ready (Unit: ms) */
-#define NCT_USB_PHY_TIMEOUT			(50)
+/* Timeout for USB PHY clock ready (Unit: us) */
+#define NCT_USB_PHY_TIMEOUT_US			(50U * USEC_PER_MSEC)
 
 /* Endpoint index enum */
 enum {
@@ -1622,12 +1623,50 @@ static enum udc_bus_speed udc_nct_device_speed(const struct device *dev)
 	return data->caps.hs ? UDC_BUS_SPEED_HS : UDC_BUS_SPEED_FS;
 }
 
+/*
+ * Endpoint registers can only be written while the PHY clock is running,
+ * use the EPA maximum packet size register to check the PHY clock.
+ */
+static bool udc_nct_phy_clk_ready(void)
+{
+	USBD->EP[EPA].USBD_EPMPS = 0x20;
+
+	return USBD->EP[EPA].USBD_EPMPS == 0x20ul;
+}
+
+/*
+ * Take the USB PHY out of suspend with the D+ pull-up disabled (SE0) and
+ * wait for the PHY clock. The pin configuration selecting the PHY clock
+ * source must be applied before.
+ */
+static int udc_nct_phy_enable(void)
+{
+	USBD->USBD_PHYCTL = BIT(NCT_USBD_PHYCTL_PHYEN);
+
+	/* Do not access other USBD registers until the PHY clock is ready */
+	if (!WAIT_FOR(udc_nct_phy_clk_ready(), NCT_USB_PHY_TIMEOUT_US, ;)) {
+		LOG_ERR("Timeout: USB PHY!");
+		return -ETIMEDOUT;
+	}
+
+	USBD->EP[EPA].USBD_EPMPS = 0x0ul;
+
+	return 0;
+}
+
 /* UDC enable device */
 static int udc_nct_enable(const struct device *dev)
 {
 	const struct udc_nct_config *config = dev->config;
+	int err;
 
 	LOG_DBG("Enable device %p", dev);
+
+	/* The PHY is suspended by udc_nct_disable() */
+	err = udc_nct_phy_enable();
+	if (err != 0) {
+		return err;
+	}
 
 	usbd_reset_dma();
 	usbd_flush_all_ep();
@@ -1667,8 +1706,9 @@ static int udc_nct_disable(const struct device *dev)
 	LOG_DBG("Disable device %p", dev);
 	irq_disable(config->irq);
 
-	USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_PHYEN);
+	/* Signal disconnect to the host, then suspend the PHY */
 	USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_DPPUEN);
+	USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_PHYEN);
 
 	return 0;
 }
@@ -1716,8 +1756,6 @@ static int udc_nct_driver_preinit(const struct device *dev)
 	struct udc_nct_data *priv = udc_get_private(dev);
 	int err;
 
-	uint64_t st;
-
 	/*
 	 * Pin configuration selects the USB PHY clock source, the clock source
 	 * must be switched before the PHY is enabled.
@@ -1728,23 +1766,9 @@ static int udc_nct_driver_preinit(const struct device *dev)
 		return err;
 	}
 
-	/* Enable USB PHY and drive SE0 */
-	USBD->USBD_PHYCTL = BIT(NCT_USBD_PHYCTL_PHYEN);
-
-	/* Wait PHY clock ready */
-	/* Don't access other USBD registers */
-	st = k_uptime_get();
-	while (1) {
-		if (k_uptime_get() - st > NCT_USB_PHY_TIMEOUT) {
-			LOG_ERR("Timeout: USB PHY!");
-			return -ETIMEDOUT;
-		}
-
-		USBD->EP[EPA].USBD_EPMPS = 0x20;
-		if (USBD->EP[EPA].USBD_EPMPS == 0x20ul) {
-			USBD->EP[EPA].USBD_EPMPS = 0x0ul;
-			break;
-		}
+	err = udc_nct_phy_enable();
+	if (err != 0) {
+		return err;
 	}
 
 	priv->cep_ram_ready = false;
