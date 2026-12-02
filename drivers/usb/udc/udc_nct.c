@@ -1612,6 +1612,12 @@ static int udc_nct_host_wakeup(const struct device *dev)
 {
 	LOG_DBG("Remote wakeup from %p", dev);
 
+	/*
+	 * The controller generates the resume signaling, RESUMEEN is
+	 * self-clearing. The PHY is only suspended by udc_nct_disable().
+	 */
+	USBD->USBD_OPER |= BIT(NCT_USBD_OPER_RESUMEEN);
+
 	return 0;
 }
 
