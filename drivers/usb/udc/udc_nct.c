@@ -978,8 +978,6 @@ static void udc_nct_isr(const struct device *dev)
 
 	/* get interrupt status */
 	gintsts = USBD->USBD_GINTSTS & USBD->USBD_GINTEN;
-	/* Avoid log flood in ISR hot path; enable only for focused debugging. */
-	LOG_DBG("isr: GINTSTS=0x%08x GINTEN=0x%08x", USBD->USBD_GINTSTS, USBD->USBD_GINTEN);
 	if (!gintsts) {
 		return;
 	}
@@ -1083,11 +1081,6 @@ static void udc_nct_isr(const struct device *dev)
 		USBD->EP[ep_hw].USBD_EPINTSTS = epintsts_raw;
 		if (!irq_ep) {
 			continue;
-		}
-
-		if (!in) {
-			LOG_DBG("EP%d OUT IRQ: raw=0x%08x en=0x%08x irq=0x%08x", ep_hw,
-				epintsts_raw, USBD->EP[ep_hw].USBD_EPINTEN, irq_ep);
 		}
 
 		if (in && priv->ep_data[ep_hw + 1U].type == USBD_EP_CFG_TYPE_ISO) {
@@ -1281,7 +1274,7 @@ static ALWAYS_INLINE void udc_nct_thread_handler(void *const arg)
 	struct udc_nct_data *priv = udc_get_private(dev);
 	struct udc_nct_ctrl_evt evt;
 
-	LOG_INF("UDC NCT driver %p thread started", dev);
+	LOG_DBG("UDC NCT driver %p thread started", dev);
 	while (true) {
 		if (k_msgq_get(&priv->ctrl_evt_msgq, &evt, K_MSEC(1)) == 0) {
 			udc_nct_ctrl_process_evt(dev, &evt);
@@ -1429,7 +1422,7 @@ static int udc_nct_ep_enable(const struct device *dev,
 	uint32_t ram_end;
 	int err;
 
-	LOG_INF("Enable ep 0x%02x", cfg->addr);
+	LOG_DBG("Enable ep 0x%02x", cfg->addr);
 
 	if (ep_idx >= NUM_OF_EP_MAX) {
 		return -EINVAL;
@@ -1474,7 +1467,7 @@ static int udc_nct_ep_enable(const struct device *dev,
 		priv->ep_data[ep_idx].ram_base = 0U;
 		priv->ep_data[ep_idx].ram_len = 0U;
 		priv->ep_data[ep_idx].type = ep_type;
-		LOG_INF("EP 0x%02x enabled with zero MPS", ep);
+		LOG_DBG("EP 0x%02x enabled with zero MPS", ep);
 
 		return 0;
 	}
@@ -1512,7 +1505,7 @@ static int udc_nct_ep_enable(const struct device *dev,
 	priv->ep_data[ep_idx].ram_len = buf_size;
 	priv->ep_data[ep_idx].type = ep_type;
 
-	LOG_INF("EP 0x%02x RAM range: [%u..%u] (%u bytes, mps=%u)",
+	LOG_DBG("EP 0x%02x RAM range: [%u..%u] (%u bytes, mps=%u)",
 		ep, ram_base, ram_end, buf_size, mps);
 
 	USBD->USBD_GINTEN |= (BIT(ep_idx) << 1);
