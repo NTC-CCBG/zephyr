@@ -35,11 +35,11 @@ LOG_MODULE_REGISTER(udc_nct, CONFIG_UDC_DRIVER_LOG_LEVEL);
  * Optional DMA acceleration switches for bulk data moves.
  * Keep TX/RX independent so throughput/CPU impact can be measured separately.
  */
-// #define UDC_NCT_DMA_TX_ENABLE
-// #define UDC_NCT_DMA_RX_ENABLE
+/* #define UDC_NCT_DMA_TX_ENABLE */
+/* #define UDC_NCT_DMA_RX_ENABLE */
 
 /* defined only for debug ISR */
-// #define DBG_USBD_IRQ
+/* #define DBG_USBD_IRQ */
 
 /* Endpoint index enum */
 enum {
@@ -62,11 +62,13 @@ enum {
 #define NCT_EP_HW_LAST				(EPL)
 #define NCT_EP_CEP					(CEP)
 
-// num_bidir_endpoints = 13 => 1 cep + 12 ep
-// Example for mctp usbd
-//   cfg.ep0 = cepout + cepin
-//   cep.ep1 = bulk_out, 
-//   cep.ep2 = bulk_in 
+/*
+ * num_bidir_endpoints = 13 => 1 cep + 12 ep
+ * Example for mctp usbd
+ *   cfg.ep0 = cepout + cepin
+ *   cep.ep1 = bulk_out,
+ *   cep.ep2 = bulk_in
+ */
 
 #define NUM_OF_EP_MAX					(DT_INST_PROP(0, num_bidir_endpoints))
 #define USB_RAM_SIZE					(DT_INST_PROP(0, usbd_ram_size))
@@ -123,8 +125,8 @@ struct udc_nct_config {
 struct udc_nct_ep_data {
 	volatile uint16_t mps;
 	volatile uint16_t in_batch_pkts;
-	volatile uint32_t ram_base;	// ep.buf_start
-	volatile uint32_t ram_len;	// ep.buf_end = buf_start + buf_len - 1
+	volatile uint32_t ram_base;	/* ep.buf_start */
+	volatile uint32_t ram_len;	/* ep.buf_end = buf_start + buf_len - 1 */
 	volatile uint32_t type;
 };
 
@@ -429,7 +431,7 @@ static inline void usbd_set_ep_buf_addr(uint32_t ep, uint32_t base, uint32_t len
 {
 	if (ep == NCT_EP_CEP) {
 		USBD->USBD_CEPBUFSTART = base;
-		USBD->USBD_CEPBUFEND = 63; // base + len - 1ul;
+		USBD->USBD_CEPBUFEND = 63; /* base + len - 1ul; */
 LOG_DBG("CEP RAM range: [%u..%u] (%u bytes)", USBD->USBD_CEPBUFSTART, USBD->USBD_CEPBUFEND, 
 		USBD->USBD_CEPBUFEND - USBD->USBD_CEPBUFSTART + 1);		
 	} else {
@@ -445,8 +447,10 @@ LOG_DBG("CEP RAM range: [%u..%u] (%u bytes)", USBD->USBD_CEPBUFSTART, USBD->USBD
 
 static inline void usbd_config_ep(uint32_t ep, uint32_t ep_type, uint32_t ep_dir)
 {
-	// Flush OUT-PIPE FIFO DATA, even for IN-PIPE, to ensure no stale data remains in FIFO
-	// set IN-PIPE mode to manual validation for bulk and interrupt endpoint
+	/*
+	 * Flush OUT-PIPE FIFO DATA, even for IN-PIPE, to ensure no stale data remains in FIFO
+	 * set IN-PIPE mode to manual validation for bulk and interrupt endpoint
+	 */
 	if (ep_type == USBD_EP_CFG_TYPE_BULK) {
 		USBD->EP[ep - 1].USBD_EPRSPCTL = (BIT(NCT_USBD_EPRSPCTL_FLUSH) | (0x01 << 1));
 	} else if (ep_type == USBD_EP_CFG_TYPE_INT) {
@@ -585,7 +589,7 @@ static inline int usbd_write_ep(uint8_t ep_idx, const uint8_t *data, uint32_t le
 	USBD->EP[ep_idx - 1].USBD_EPTXCNT = len;
 
 #elif (RUN_BULK_IN_MODE == RUN_FLY_MODE)
-	// Only support only when every data payload = MPS
+	/* Only supported when every data payload equals MPS */
 #endif
 
 	return 0;
@@ -616,7 +620,6 @@ static inline int usbd_read_ep(uint8_t ep_hw, struct net_buf *buf, uint32_t len)
 	const struct device *dev = nct_udc_device_get();
 	struct udc_nct_data *priv = udc_get_private(dev);
 	k_spinlock_key_t key = k_spin_lock(&priv->dma_lock);
-//	uint32_t ep_num = (uint32_t)ep_hw;
 
 	while (USBD->USBD_DMACTL & BIT(NCT_USBD_DMACTL_DMAEN)) {
 		/* wait until DMA is ready (previous transfer is done) */
@@ -788,8 +791,10 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 
 			USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_STSDONEIEN);
 
-			// For the Control Read transaction,
-			// we must set NAKCLR here to let NCT6694D ack the STATUS OUT sent by host.
+			/*
+			 * For the Control Read transaction,
+			 * we must set NAKCLR here to let NCT6694D ack the STATUS OUT sent by host.
+			 */
 			USBD_SET_CEP_STATE(USBD_CEPCTL_NAKCLR);
 			nct_ep_set_busy(dev, ep, true);
 			return 0;
@@ -1416,7 +1421,7 @@ udc_nct_log_ctrl_buf_meta("CTL SETUP buf", buf);
 udc_nct_log_ep0_out_head(dev, "setup-before-feed");
 
 		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT)) {
-			// control write
+			/* control write */
 			wLength = nct_data_stage_length(buf);
 			if (udc_nct_ctrl_alloc_active_dout(dev, wLength) == NULL) {
 				err = -ENOMEM;
@@ -1424,10 +1429,10 @@ udc_nct_log_ep0_out_head(dev, "setup-before-feed");
 			}
 udc_nct_log_ep0_out_head(dev, "setup-after-data-feed");
 		} else if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_IN)) {
-			// control read
+			/* control read */
 			err = nct_ctrl_submit_s_in_status(dev);
 		} else {
-			// no data stage
+			/* no data stage */
 			err = nct_ctrl_submit_s_status(dev);
 		}
 
@@ -1694,7 +1699,7 @@ static void udc_nct_cep_isr(const struct device *dev)
 		nct_ep_set_busy(dev, USB_CONTROL_EP_OUT, false);
 		nct_ep_set_busy(dev, USB_CONTROL_EP_IN, false);
 
-		// copy setup packet from hardware registers to private buffer
+		/* copy setup packet from hardware registers to private buffer */
 		priv->setup[0] = (uint8_t)(USBD->USBD_SETUP1_0 & 0xfful);
 		priv->setup[1] = (uint8_t)((USBD->USBD_SETUP1_0 >> 8) & 0xfful);
 		priv->setup[2] = (uint8_t)(USBD->USBD_SETUP3_2 & 0xfful);
@@ -1714,7 +1719,7 @@ static void udc_nct_cep_isr(const struct device *dev)
 
 		priv->dbg_setup_seq++;
 
-		// copy setup packet to a net_buf and enqueue for processing in thread context
+		/* copy setup packet to a net_buf and enqueue for processing in thread context */
 		buf = nct_buf_get(dev, USB_CONTROL_EP_OUT);
 		if (buf == NULL) {
 			return;
@@ -1744,7 +1749,10 @@ udc_nct_log_ep0_out_head(dev, "setup-pop-next-head");
 
 		USBD->USBD_CEPINTSTS = BIT(NCT_USBD_CEPINTSTS_RXPKIF);
 
-		// data_out or status_out packet received, read bytes from hardware registers to buffer
+		/*
+		 * data_out or status_out packet received, read bytes from hardware
+		 * registers to buffer
+		 */
 		len = USBD->USBD_CEPDATCNT & 0xFFFFul;
 		was_status_out = nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_STATUS_OUT);
 		if (nct_ctrl_stage_is(dev, NCT_CTRL_STAGE_DATA_OUT) && priv->ctrl_out_active != NULL) {
@@ -1812,11 +1820,11 @@ udc_nct_log_ep0_out_head(dev, "rxpk-pop-next-head");
 		} 
 		else {
 			/*
-			* Expected timing window:
-			* RXPK can arrive before the queued SETUP event is processed in thread
-			* context and before the next OUT buffer is prepared. In this case the
-			* host retries in a later frame after software re-arms the buffer.
-			*/
+			 * Expected timing window:
+			 * RXPK can arrive before the queued SETUP event is processed in thread
+			 * context and before the next OUT buffer is prepared. In this case the
+			 * host retries in a later frame after software re-arms the buffer.
+			 */
 		}
 	}
 
@@ -1839,12 +1847,12 @@ udc_nct_log_ep0_out_head(dev, "rxpk-pop-next-head");
 }
 
 /**
-  * @brief  USBD_SetEpBufAddr, Set Endpoint buffer address
-  * @param[in]  u32Ep      Endpoint Number
-  * @param[in]  u32Base    Buffer Start Address
-  * @param[in]  u32Len     Buffer length
-  * @retval None.
-  */
+ * @brief  USBD_SetEpBufAddr, Set Endpoint buffer address
+ * @param[in]  u32Ep      Endpoint Number
+ * @param[in]  u32Base    Buffer Start Address
+ * @param[in]  u32Len     Buffer length
+ * @retval None.
+ */
 __STATIC_INLINE void USBD_SetEpBufAddr(uint32_t u32Ep, uint32_t u32Base, uint32_t u32Len)
 {
     if (u32Ep == CEP)
@@ -1865,8 +1873,6 @@ static void InitForHighSpeed(void)
 {
     /* Control endpoint */
     USBD_SetEpBufAddr(CEP, CEP_BUF_BASE, CEP_MAX_PKT_SIZE);
-    // USBD_ENABLE_CEP_INT(USBD_CEPINTEN_SETUPPKIEN_Msk);
-	// USBD->USBD_CEPINTEN = BIT(NCT_USBD_CEPINTEN_SETUPPKIEN);
 }
 
 /* static */ void InitForFullSpeed(void)
@@ -1931,7 +1937,6 @@ static void udc_nct_isr(const struct device *dev)
 			USBD->USBD_BUSINTEN = BIT(NCT_USBD_BUSINTEN_RSTIEN) |
 					      BIT(NCT_USBD_BUSINTEN_SUSPENDIEN);
 
-            // HSUSBD_CLR_BUS_INT_FLAG(HSUSBD_BUSINTSTS_RESUMEIF_Msk);			
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_RESUMEIF);
 		}
 
@@ -1962,7 +1967,10 @@ static void udc_nct_isr(const struct device *dev)
 			if (!IS_BIT_SET(USBD->USBD_PHYCTL, NCT_USBD_PHYCTL_VBUSDET)) {
 				USBD->USBD_PHYCTL &= ~BIT(NCT_USBD_PHYCTL_DPPUEN);
 			} else {
-				// USBD->USBD_PHYCTL |= BIT(NCT_USBD_PHYCTL_PHYEN) | BIT(NCT_USBD_PHYCTL_DPPUEN);
+				/*
+				 * USBD->USBD_PHYCTL |= BIT(NCT_USBD_PHYCTL_PHYEN) |
+				 *                      BIT(NCT_USBD_PHYCTL_DPPUEN);
+				 */
 			}
 
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_VBUSDETIF);
@@ -2184,7 +2192,7 @@ static ALWAYS_INLINE void udc_nct_thread_handler(void *const arg)
 
 			udc_nct_ctrl_process_evt(dev, &evt);
 
-			// work only when there are many control events queued up
+			/* work only when there are many control events queued up */
 			while (k_msgq_get(&priv->ctrl_evt_msgq, &evt, K_NO_WAIT) == 0) {
 				if (priv->ctrl_reset_pending != 0U && evt.type != CTRL_EVT_RESET) {
 					LOG_DBG("drop stale ctrl evt while reset pending #%u %s",
@@ -2511,7 +2519,7 @@ static int udc_nct_enable(const struct device *dev)
 		return err;
 	}
 
-	// prepare control OUT queue and buffers before enabling interrupts
+	/* prepare control OUT queue and buffers before enabling interrupts */
 	priv->ctrl_out_queued = 0U;
 	err = usbd_ctrl_feed_dout(dev, SETUP_PKT_SIZE);
 	if (err != 0) {
@@ -2561,7 +2569,7 @@ static int udc_nct_disable(const struct device *dev)
 /* UDC init */
 static int udc_nct_init(const struct device *dev)
 {
-	// Init endpoint for Control Pipe
+	/* Init endpoint for Control Pipe */
 	if (udc_ep_enable_internal(dev, 
 			USB_CONTROL_EP_OUT, USB_EP_TYPE_CONTROL, CEP_MAX_PKT_SIZE, 0)) {
 		LOG_ERR("Failed to enable control endpoint OUT");
@@ -2633,7 +2641,7 @@ static int udc_nct_driver_preinit(const struct device *dev)
 	data->caps.rwup = true;
 	data->caps.out_ack = false;
 	data->caps.addr_before_status = false;
-	data->caps.mps0 = UDC_MPS0_64;	// control pipe max packet size
+	data->caps.mps0 = UDC_MPS0_64;	/* control pipe max packet size */
 	
 	/*
 	 * Non-control endpoints support a maximum packet size up to 1024
@@ -2646,7 +2654,7 @@ static int udc_nct_driver_preinit(const struct device *dev)
 		mps = 1024;
 	}
 
-	// Init OUT endpoint configurations and register with UDC core
+	/* Init OUT endpoint configurations and register with UDC core */
 	int i;
 	for (i = 0; i < config->num_bidir_endpoints; i++) {
 		config->ep_cfg_out[i].caps.out = 1;
@@ -2671,7 +2679,7 @@ static int udc_nct_driver_preinit(const struct device *dev)
 		}
 	}
 
-	// Init IN endpoint configurations and register with UDC core
+	/* Init IN endpoint configurations and register with UDC core */
 	for (i = 0; i < config->num_bidir_endpoints; i++) {
 		config->ep_cfg_in[i].caps.in = 1;
 		if (i == 0) {
