@@ -114,6 +114,8 @@ struct udc_nct_config {
 struct udc_nct_ep_data {
 	volatile uint16_t mps;
 	volatile uint16_t in_batch_pkts;
+	/* Bytes of the IN request loaded so far, if it exceeds the endpoint RAM */
+	volatile uint32_t in_offset;
 	volatile uint32_t ram_base;	/* ep.buf_start */
 	volatile uint32_t ram_len;	/* ep.buf_end = buf_start + buf_len - 1 */
 	volatile uint32_t type;
@@ -228,6 +230,7 @@ static void udc_nct_reset_ep_ram_state(const struct device *dev)
 	for (int i = 0; i < config->num_bidir_endpoints; i++) {
 		priv->ep_data[i].mps = 0U;
 		priv->ep_data[i].in_batch_pkts = 0U;
+		priv->ep_data[i].in_offset = 0U;
 		priv->ep_data[i].ram_base = 0U;
 		priv->ep_data[i].ram_len = 0U;
 		priv->ep_data[i].type = 0U;
@@ -571,12 +574,23 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 	const uint8_t *tx_data = buf->data;
 	uint32_t tx_len = buf->len;
 	uint16_t tx_pkts = 1U;
+	uint32_t offset = priv->ep_data[ep_idx].in_offset;
 
-	/*
-	 * Aggregate queued IN requests when endpoint is idle, bounded by endpoint
-	 * RAM length so one kick can transmit as much queued data as possible.
-	 */
-	if (priv->ep_data[ep_idx].ram_len > 0U) {
+	if (offset != 0U || buf->len > priv->ep_data[ep_idx].ram_len) {
+		/*
+		 * The request does not fit into the endpoint RAM, load it in
+		 * pieces of the endpoint RAM size, the next piece is loaded
+		 * when the packet buffer is empty.
+		 */
+		tx_data = buf->data + offset;
+		tx_len = MIN(buf->len - offset, priv->ep_data[ep_idx].ram_len);
+		priv->ep_data[ep_idx].in_offset = offset + tx_len;
+	} else if (priv->ep_data[ep_idx].ram_len > 0U) {
+		/*
+		 * Aggregate queued IN requests when endpoint is idle, bounded by
+		 * endpoint RAM length so one kick can transmit as much queued data
+		 * as possible.
+		 */
 		sys_slist_t list;
 		struct net_buf *iter;
 		struct net_buf *depth_iter;
@@ -632,6 +646,7 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 	if (ret < 0) {
 		LOG_ERR("EP 0x%02x IN: write_ep failed %d", ep, ret);
 		priv->ep_data[ep_idx].in_batch_pkts = 0U;
+		priv->ep_data[ep_idx].in_offset = 0U;
 		return ret;
 	}
 
@@ -882,6 +897,7 @@ static void udc_nct_ctrl_handle_reset(const struct device *dev)
 		nct_ep_set_busy(dev, config->ep_cfg_out[i].addr, false);
 		nct_ep_set_busy(dev, config->ep_cfg_in[i].addr, false);
 		priv->ep_data[i].in_batch_pkts = 0U;
+		priv->ep_data[i].in_offset = 0U;
 	}
 
 	/*
@@ -1183,6 +1199,21 @@ static void udc_nct_isr(const struct device *dev)
 				continue;
 			}
 
+			buf = nct_buf_peek(dev, ep_addr);
+			if (buf != NULL && priv->ep_data[ep_idx].in_offset != 0U &&
+			    priv->ep_data[ep_idx].in_offset < buf->len) {
+				int err;
+
+				nct_ep_set_busy(dev, ep_addr, false);
+				err = udc_nct_kick_ep(dev, udc_get_ep_cfg(dev, ep_addr));
+				if (err != 0) {
+					LOG_ERR("EP 0x%02x IN: kick failed %d", ep_addr, err);
+				}
+
+				continue;
+			}
+
+			priv->ep_data[ep_idx].in_offset = 0U;
 			nct_ep_set_busy(dev, ep_addr, false);
 			for (uint16_t i = 0U; i < done_pkts; i++) {
 				buf = nct_buf_get(dev, ep_addr);
@@ -1372,6 +1403,7 @@ static int udc_nct_ep_dequeue(const struct device *dev,
 
 	if (USB_EP_DIR_IS_IN(cfg->addr) && ep_idx < NUM_OF_EP_MAX) {
 		priv->ep_data[ep_idx].in_batch_pkts = 0U;
+		priv->ep_data[ep_idx].in_offset = 0U;
 	}
 
 	if (ep_idx != 0U && ep_idx < NUM_OF_EP_MAX &&
@@ -1495,6 +1527,7 @@ static int udc_nct_ep_enable(const struct device *dev,
 		 */
 		priv->ep_data[ep_idx].mps = 0U;
 		priv->ep_data[ep_idx].in_batch_pkts = 0U;
+		priv->ep_data[ep_idx].in_offset = 0U;
 		priv->ep_data[ep_idx].ram_base = 0U;
 		priv->ep_data[ep_idx].ram_len = 0U;
 		priv->ep_data[ep_idx].type = ep_type;
@@ -1532,6 +1565,7 @@ static int udc_nct_ep_enable(const struct device *dev,
 
 	priv->ep_data[ep_idx].mps = mps;
 	priv->ep_data[ep_idx].in_batch_pkts = 0U;
+	priv->ep_data[ep_idx].in_offset = 0U;
 	priv->ep_data[ep_idx].ram_base = ram_base;
 	priv->ep_data[ep_idx].ram_len = buf_size;
 	priv->ep_data[ep_idx].type = ep_type;
@@ -1565,6 +1599,7 @@ static int udc_nct_ep_disable(const struct device *dev,
 
 	if (USB_EP_DIR_IS_IN(cfg->addr) && ep_idx < NUM_OF_EP_MAX) {
 		priv->ep_data[ep_idx].in_batch_pkts = 0U;
+		priv->ep_data[ep_idx].in_offset = 0U;
 	}
 
 	USBD->EP[ep_idx - 1].USBD_EPINTSTS = 0x1FFF;
