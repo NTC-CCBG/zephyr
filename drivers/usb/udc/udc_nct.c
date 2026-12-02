@@ -452,9 +452,15 @@ static inline void usbd_config_ep(uint32_t ep, uint32_t ep_type, uint32_t ep_dir
 	 * set IN-PIPE mode to manual validation for bulk and interrupt endpoint
 	 */
 	if (ep_type == USBD_EP_CFG_TYPE_BULK) {
-		USBD->EP[ep - 1].USBD_EPRSPCTL = (BIT(NCT_USBD_EPRSPCTL_FLUSH) | (0x01 << 1));
+		USBD->EP[ep - 1].USBD_EPRSPCTL =
+			BIT(NCT_USBD_EPRSPCTL_FLUSH) |
+			FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK,
+				   UDC_NCT_EPRSPCTL_MODE_MANUAL);
 	} else if (ep_type == USBD_EP_CFG_TYPE_INT) {
-		USBD->EP[ep - 1].USBD_EPRSPCTL = (BIT(NCT_USBD_EPRSPCTL_FLUSH) | (0x01 << 1));
+		USBD->EP[ep - 1].USBD_EPRSPCTL =
+			BIT(NCT_USBD_EPRSPCTL_FLUSH) |
+			FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK,
+				   UDC_NCT_EPRSPCTL_MODE_MANUAL);
 	} else if (ep_type == USBD_EP_CFG_TYPE_ISO) {
 		/* MODE is ignored by the controller for OUT endpoints. */
 		USBD->EP[ep - 1].USBD_EPRSPCTL =
@@ -487,7 +493,12 @@ static inline int usbd_write_ep(uint8_t ep_idx, const uint8_t *data, uint32_t le
 	}
 
 #if (RUN_BULK_IN_MODE == RUN_AUTO_VALIDATE_MODE)
-	uint32_t rspctl = BIT(2) | BIT(1);
+	/*
+	 * MODE was previously written as the reserved value 11b, which the
+	 * controller treats as Auto-Validate mode. Write Auto-Validate mode
+	 * explicitly instead.
+	 */
+	uint32_t rspctl = FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK, UDC_NCT_EPRSPCTL_MODE_AUTO);
 	uint32_t mps = USBD->EP[ep_idx - 1].USBD_EPMPS;
 
 	USBD->EP[ep_idx - 1].USBD_EPRSPCTL = 0;
@@ -536,7 +547,7 @@ static inline int usbd_write_ep(uint8_t ep_idx, const uint8_t *data, uint32_t le
 	 * TOGGLE (bit3) may have write side effects on this controller, so
 	 * program only the required response bits explicitly per transfer.
 	 */
-	uint32_t rspctl = BIT(1);
+	uint32_t rspctl = FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK, UDC_NCT_EPRSPCTL_MODE_MANUAL);
 
 	/* Performance measurement: start timing */
 	int64_t start_time = k_uptime_ticks();
@@ -613,7 +624,7 @@ static inline int usbd_read_ep(uint8_t ep_hw, struct net_buf *buf, uint32_t len)
 	}
 
 	if (net_buf_tailroom(buf) < len) {
-		return -ENOSPC;
+		return -EOVERFLOW;
 	}
 
 	#if defined(UDC_NCT_DMA_RX_ENABLE)
@@ -664,6 +675,18 @@ static inline void usbd_flush_all_ep(void)
 	}
 }
 
+/*
+ * Flush the packet buffer of a non-control endpoint. The IN mode and halt
+ * state are kept, TOGGLE is written as 0 so the data toggle is not changed.
+ */
+static inline void usbd_flush_ep(uint8_t ep_hw)
+{
+	uint32_t rspctl = USBD->EP[ep_hw].USBD_EPRSPCTL;
+
+	rspctl &= UDC_NCT_EPRSPCTL_MODE_MASK | BIT(NCT_USBD_EPRSPCTL_HALT);
+	USBD->EP[ep_hw].USBD_EPRSPCTL = rspctl | BIT(NCT_USBD_EPRSPCTL_FLUSH);
+}
+
 static inline void usbd_clear_all_ep_intsts(void)
 {
 	uint8_t i;
@@ -706,6 +729,7 @@ static void udc_nct_resume_pending_out(const struct device *dev, uint8_t ep_addr
 {
 	uint8_t ep_hw = USB_EP_GET_IDX(ep_addr) - 1U;
 	unsigned int lock_key;
+	int err;
 	uint32_t rx_int_mask = BIT(NCT_USBD_EPINTEN_RXPKIEN) |
 			      BIT(NCT_USBD_EPINTEN_SHORTRXIEN);
 
@@ -733,14 +757,71 @@ static void udc_nct_resume_pending_out(const struct device *dev, uint8_t ep_addr
 			break;
 		}
 
-		usbd_read_ep(ep_hw, buf, pending_len);
+		err = usbd_read_ep(ep_hw, buf, pending_len);
+		if (err != 0) {
+			/* Drop the packet that does not fit, or the FIFO stays stuck. */
+			usbd_flush_ep(ep_hw);
+		}
+
 		nct_ep_set_busy(dev, ep_addr, false);
-		udc_submit_ep_event(dev, buf, 0);
+		udc_submit_ep_event(dev, buf, err);
+		if (err != 0) {
+			break;
+		}
 	}
 
 	irq_unlock(lock_key);
 }
 
+/*
+ * Load one isochronous IN packet. The endpoint is in Fly mode, the packet
+ * buffer content is sent on the next IN token, so the buffer must never
+ * hold more than one request. Completion is signaled by TXPKIF, because
+ * there is no handshake for isochronous transfers.
+ */
+static int udc_nct_kick_iso_in(const struct device *dev, struct udc_ep_config *cfg)
+{
+	struct udc_nct_data *priv = udc_get_private(dev);
+	uint8_t ep_idx = USB_EP_GET_IDX(cfg->addr);
+	uint16_t mps = priv->ep_data[ep_idx].mps;
+	struct net_buf *buf;
+
+	while (true) {
+		buf = nct_buf_peek(dev, cfg->addr);
+		if (buf == NULL) {
+			return 0;
+		}
+
+		if (buf->len <= mps) {
+			break;
+		}
+
+		/* High-bandwidth transfers are not supported, one request is one packet. */
+		LOG_ERR("EP 0x%02x ISO IN: len %u exceeds MPS %u", cfg->addr, buf->len, mps);
+		buf = nct_buf_get(dev, cfg->addr);
+		udc_submit_ep_event(dev, buf, -EMSGSIZE);
+	}
+
+	USBD->EP[ep_idx - 1].USBD_EPINTSTS = BIT(NCT_USBD_EPINTSTS_INTKIF) |
+					     BIT(NCT_USBD_EPINTSTS_TXPKIF) |
+					     BIT(NCT_USBD_EPINTSTS_SHORTTXIF);
+
+	if (buf->len == 0U) {
+		USBD->EP[ep_idx - 1].USBD_EPRSPCTL =
+			FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK, UDC_NCT_EPRSPCTL_MODE_FLY) |
+			BIT(NCT_USBD_EPRSPCTL_ZEROLEN);
+	} else {
+		for (uint32_t i = 0U; i < buf->len; i++) {
+			M8(&USBD->EP[ep_idx - 1].USBD_EPDAT_BYTE) = buf->data[i];
+		}
+	}
+
+	priv->ep_data[ep_idx].in_batch_pkts = 1U;
+	nct_ep_set_busy(dev, cfg->addr, true);
+	USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_TXPKIEN);
+
+	return 0;
+}
 
 static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 {
@@ -865,9 +946,18 @@ static int udc_nct_kick_ep(const struct device *dev, struct udc_ep_config *cfg)
 		/* Drop stale OUT receive flags before enabling RX interrupts. */
 		USBD->EP[ep_idx - 1].USBD_EPINTSTS = BIT(NCT_USBD_EPINTSTS_RXPKIF) |
 						 BIT(NCT_USBD_EPINTSTS_SHORTRXIF);
-		USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_RXPKIEN) |
-						 BIT(NCT_USBD_EPINTEN_SHORTRXIEN);
+		if (priv->ep_data[ep_idx].type == USBD_EP_CFG_TYPE_ISO) {
+			/* SHORTRXIF is only reported for bulk OUT short packets. */
+			USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_RXPKIEN);
+		} else {
+			USBD->EP[ep_idx - 1].USBD_EPINTEN = BIT(NCT_USBD_EPINTEN_RXPKIEN) |
+							 BIT(NCT_USBD_EPINTEN_SHORTRXIEN);
+		}
 		return 0;
+	}
+
+	if (priv->ep_data[ep_idx].type == USBD_EP_CFG_TYPE_ISO) {
+		return udc_nct_kick_iso_in(dev, cfg);
 	}
 
 	const uint8_t *tx_data = buf->data;
@@ -2012,6 +2102,34 @@ static void udc_nct_isr(const struct device *dev)
 		LOG_DBG("EP%d%s IRQ: raw=0x%08x en=0x%08x irq=0x%08x", ep_hw, in ? " IN" : " OUT", epintsts_raw, USBD->EP[ep_hw].USBD_EPINTEN, irq_ep);
 #endif
 
+		if (in && priv->ep_data[ep_hw + 1U].type == USBD_EP_CFG_TYPE_ISO) {
+			int err;
+
+			/*
+			 * TXPKIF: the isochronous packet was sent. Complete the
+			 * request and load the next packet right away, so that it
+			 * is ready for the next frame.
+			 */
+			USBD->EP[ep_hw].USBD_EPINTEN = 0U;
+			if (priv->ep_data[ep_hw + 1U].in_batch_pkts == 0U) {
+				continue;
+			}
+
+			priv->ep_data[ep_hw + 1U].in_batch_pkts = 0U;
+			nct_ep_set_busy(dev, ep_addr, false);
+			buf = nct_buf_get(dev, ep_addr);
+			if (buf != NULL) {
+				udc_submit_ep_event(dev, buf, 0);
+			}
+
+			err = udc_nct_kick_ep(dev, udc_get_ep_cfg(dev, ep_addr));
+			if (err != 0) {
+				LOG_ERR("EP 0x%02x ISO IN: kick failed %d", ep_addr, err);
+			}
+
+			continue;
+		}
+
 		/*
 		 * For bulk IN: INTKIF fires once per ACKed packet, not once per
 		 * complete transfer. If FIFO still has data, more packets remain.
@@ -2099,11 +2217,18 @@ LOG_DBG("EP%d IN IRQ: no buffer, disable INT to avoid ISR flood", ep_hw);
 
 		if (!in) {
 			uint32_t len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
-			usbd_read_ep(ep_hw, buf, len);
-			nct_ep_set_busy(dev, ep_addr, false);
-			udc_submit_ep_event(dev, buf, 0);
+			int err;
 
-			while (true) {
+			err = usbd_read_ep(ep_hw, buf, len);
+			if (err != 0) {
+				/* Drop the packet that does not fit, or the FIFO stays stuck. */
+				usbd_flush_ep(ep_hw);
+			}
+
+			nct_ep_set_busy(dev, ep_addr, false);
+			udc_submit_ep_event(dev, buf, err);
+
+			while (err == 0) {
 				uint32_t pending_len = USBD->EP[ep_hw].USBD_EPDATCNT & 0xFFFFul;
 
 				if (pending_len == 0U) {
@@ -2115,8 +2240,12 @@ LOG_DBG("EP%d IN IRQ: no buffer, disable INT to avoid ISR flood", ep_hw);
 					break;
 				}
 
-				usbd_read_ep(ep_hw, buf, pending_len);
-				udc_submit_ep_event(dev, buf, 0);
+				err = usbd_read_ep(ep_hw, buf, pending_len);
+				if (err != 0) {
+					usbd_flush_ep(ep_hw);
+				}
+
+				udc_submit_ep_event(dev, buf, err);
 			}
 
 			continue;
@@ -2254,6 +2383,21 @@ static int udc_nct_ep_dequeue(const struct device *dev,
 
 	if (USB_EP_DIR_IS_IN(cfg->addr) && ep_idx < NUM_OF_EP_MAX) {
 		priv->ep_data[ep_idx].in_batch_pkts = 0U;
+	}
+
+	if (ep_idx != 0U && ep_idx < NUM_OF_EP_MAX &&
+	    priv->ep_data[ep_idx].type == USBD_EP_CFG_TYPE_ISO) {
+		/*
+		 * An isochronous packet still in the packet buffer would be sent
+		 * or delivered after its request was cancelled, drop it.
+		 */
+		if (usbd_ep_is_enabled(ep_idx)) {
+			USBD->EP[ep_idx - 1].USBD_EPINTEN = 0U;
+			usbd_flush_ep(ep_idx - 1U);
+			USBD->EP[ep_idx - 1].USBD_EPINTSTS = 0x1FFF;
+		}
+
+		nct_ep_set_busy(dev, cfg->addr, false);
 	}
 
 	buf = nct_buf_get_all(dev, cfg->addr);
@@ -2443,6 +2587,15 @@ static int udc_nct_ep_disable(const struct device *dev,
 
 	USBD->EP[ep_idx - 1].USBD_EPINTSTS = 0x1FFF;
 	USBD->EP[ep_idx - 1].USBD_EPINTEN = 0;
+	if (priv->ep_data[ep_idx].type == USBD_EP_CFG_TYPE_ISO) {
+		/* Do not leave a stale isochronous packet in the packet buffer. */
+		if (usbd_ep_is_enabled(ep_idx)) {
+			usbd_flush_ep(ep_idx - 1U);
+		}
+
+		nct_ep_set_busy(dev, cfg->addr, false);
+	}
+
 	USBD->EP[ep_idx - 1].USBD_EPCFG &= ~BIT(NCT_USBD_EPCFG_EPEN);
 
 	/* Release the endpoint RAM range for reuse */
