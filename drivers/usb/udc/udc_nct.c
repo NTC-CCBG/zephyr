@@ -979,6 +979,29 @@ static void udc_nct_cep_isr(const struct device *dev)
 	}
 }
 
+/*
+ * SUSPENDIF is set by default and again on every suspend request, so only
+ * the interrupt of the next expected bus state transition is enabled: resume
+ * while suspended, suspend otherwise. Its stale status bit is cleared first.
+ * Other bus interrupt enables, e.g. RSTIEN and VBUSDETIEN, are kept.
+ */
+static void udc_nct_bus_irq_arm(bool suspended)
+{
+	uint32_t inten = USBD->USBD_BUSINTEN;
+
+	inten &= ~(BIT(NCT_USBD_BUSINTEN_SUSPENDIEN) | BIT(NCT_USBD_BUSINTEN_RESUMEIEN));
+
+	if (suspended) {
+		USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_RESUMEIF);
+		inten |= BIT(NCT_USBD_BUSINTEN_RESUMEIEN);
+	} else {
+		USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_SUSPENDIF);
+		inten |= BIT(NCT_USBD_BUSINTEN_SUSPENDIEN);
+	}
+
+	USBD->USBD_BUSINTEN = inten;
+}
+
 static void udc_nct_isr(const struct device *dev)
 {
 	volatile uint32_t gintsts, busintsts;
@@ -1012,8 +1035,10 @@ static void udc_nct_isr(const struct device *dev)
 			evt.type = CTRL_EVT_RESET;
 			(void)udc_nct_ctrl_post(dev, &evt);
 
-			/* Clear Bus interrupt flag */
-			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_RSTIF);
+			/* Bus reset also ends a suspend, drop a stale resume */
+			USBD->USBD_BUSINTSTS =
+				BIT(NCT_USBD_BUSINTSTS_RSTIF) | BIT(NCT_USBD_BUSINTSTS_RESUMEIF);
+			udc_nct_bus_irq_arm(false);
 			k_spin_unlock(&priv->state_lock, state_key);
 			return;
 		}
@@ -1023,10 +1048,7 @@ static void udc_nct_isr(const struct device *dev)
 				udc_submit_event(dev, UDC_EVT_RESUME, 0);
 			}
 
-			/* After resume, next meaningful transitions are suspend or reset. */
-			USBD->USBD_BUSINTEN = BIT(NCT_USBD_BUSINTEN_RSTIEN) |
-					      BIT(NCT_USBD_BUSINTEN_SUSPENDIEN);
-
+			udc_nct_bus_irq_arm(false);
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_RESUMEIF);
 		}
 
@@ -1034,9 +1056,8 @@ static void udc_nct_isr(const struct device *dev)
 			if (enabled) {
 				udc_submit_event(dev, UDC_EVT_SUSPEND, 0);
 			}
-			/* While suspended, wait for resume or reset. */
-			USBD->USBD_BUSINTEN = BIT(NCT_USBD_BUSINTEN_RSTIEN) |
-					      BIT(NCT_USBD_BUSINTEN_RESUMEIEN);
+
+			udc_nct_bus_irq_arm(true);
 			USBD->USBD_BUSINTSTS = BIT(NCT_USBD_BUSINTSTS_SUSPENDIF);
 		}
 
