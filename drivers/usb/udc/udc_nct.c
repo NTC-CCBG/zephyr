@@ -267,15 +267,18 @@ static inline void usbd_config_ep(uint32_t ep, uint32_t ep_type, uint32_t ep_dir
 	/*
 	 * Flush OUT-PIPE FIFO DATA, even for IN-PIPE, to ensure no stale data remains in FIFO
 	 * set IN-PIPE mode to manual validation for bulk and interrupt endpoint
+	 * and reset the data toggle to DATA0
 	 */
 	if (ep_type == USBD_EP_CFG_TYPE_BULK) {
 		USBD->EP[ep - 1].USBD_EPRSPCTL =
 			BIT(NCT_USBD_EPRSPCTL_FLUSH) |
+			BIT(NCT_USBD_EPRSPCTL_TOGGLE) |
 			FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK,
 				   UDC_NCT_EPRSPCTL_MODE_MANUAL);
 	} else if (ep_type == USBD_EP_CFG_TYPE_INT) {
 		USBD->EP[ep - 1].USBD_EPRSPCTL =
 			BIT(NCT_USBD_EPRSPCTL_FLUSH) |
+			BIT(NCT_USBD_EPRSPCTL_TOGGLE) |
 			FIELD_PREP(UDC_NCT_EPRSPCTL_MODE_MASK,
 				   UDC_NCT_EPRSPCTL_MODE_MANUAL);
 	} else if (ep_type == USBD_EP_CFG_TYPE_ISO) {
