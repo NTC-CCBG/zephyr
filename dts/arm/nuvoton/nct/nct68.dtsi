@@ -363,7 +363,7 @@
 		};
 		
 		usbh: usbh@40013000 {
-			compatible = "nuvoton,nct-usbh";
+			compatible = "nuvoton,nct-uhc";
 			reg = <0x40013000 0x210>;
 			interrupts = <79 3>;
 			status = "disabled";

@@ -126,6 +126,15 @@
 		pinmux = <&alt5_peci_en>;
 	};
 
+	/* USB 1.1 host interfaces */
+	/omit-if-no-ref/ usbh_usbsw_sel: periph-usbh-usbsw-sel {
+		pinmux = <&alt0_usbsw_sl>;
+	};
+
+	/omit-if-no-ref/ usbh_phy_ponrst: periph-usbh-phy-ponrst {
+		pinmux = <&alt69_usbh_phy_ponrst>;
+	};
+
 	/omit-if-no-ref/ pwm0_sl_gp82: pwm0-sel {
 		pinmux = <&alt4_pwm0_sl>;
 	};

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#define DT_DRV_COMPAT   nuvoton_nct_usbh
+#define DT_DRV_COMPAT   nuvoton_nct_uhc
 
 #include <errno.h>
 
