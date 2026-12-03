@@ -1,0 +1,27 @@
+# Copyright (c) 2026 Nuvoton Technology Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Nuvoton NCT USB 1.1 host controller
+
+  OHCI (OpenHCI Rev 1.0) compatible low-speed/full-speed USB host
+  controller with an integrated root hub.
+
+  The optional pin configuration is used to route the USB port to the
+  USB 1.1 host PHY and to release the PHY from reset, for example:
+
+    &usbh {
+            pinctrl-0 = <&usbh_usbsw_sel &usbh_phy_ponrst>;
+            pinctrl-names = "default";
+    };
+
+compatible: "nuvoton,nct-uhc"
+
+include: [usb-controller.yaml, pinctrl-device.yaml]
+
+properties:
+  reg:
+    required: true
+
+  interrupts:
+    required: true
