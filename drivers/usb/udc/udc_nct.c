@@ -1367,11 +1367,10 @@ static int udc_nct_ep_dequeue(const struct device *dev,
 		priv->ep_data[ep_idx].in_offset = 0U;
 	}
 
-	if (ep_idx != 0U && ep_idx < NUM_OF_EP_MAX &&
-	    priv->ep_data[ep_idx].type == USBD_EP_CFG_TYPE_ISO) {
+	if (ep_idx != 0U && ep_idx < NUM_OF_EP_MAX) {
 		/*
-		 * An isochronous packet still in the packet buffer would be sent
-		 * or delivered after its request was cancelled, drop it.
+		 * A packet still in the packet buffer would be sent or delivered
+		 * after its request was cancelled, drop it.
 		 */
 		if (usbd_ep_is_enabled(ep_idx)) {
 			USBD->EP[ep_idx - 1].USBD_EPINTEN = 0U;
