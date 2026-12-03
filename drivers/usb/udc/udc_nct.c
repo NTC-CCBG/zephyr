@@ -387,6 +387,21 @@ static inline void usbd_flush_ep(uint8_t ep_hw)
 	USBD->EP[ep_hw].USBD_EPRSPCTL = rspctl | BIT(NCT_USBD_EPRSPCTL_FLUSH);
 }
 
+/*
+ * Update HALT and TOGGLE of a non-control endpoint. HALT is set only if
+ * requested, TOGGLE is written as 1 to reset the data toggle to DATA0. MODE,
+ * DISBUF and the pending SHORTTXEN/ZEROLEN state are written back as read,
+ * FLUSH is never set.
+ */
+static inline void usbd_set_ep_rspctl(uint8_t ep_hw, uint32_t bits)
+{
+	uint32_t rspctl = USBD->EP[ep_hw].USBD_EPRSPCTL;
+
+	rspctl &= ~(BIT(NCT_USBD_EPRSPCTL_FLUSH) | BIT(NCT_USBD_EPRSPCTL_TOGGLE) |
+		    BIT(NCT_USBD_EPRSPCTL_HALT));
+	USBD->EP[ep_hw].USBD_EPRSPCTL = rspctl | bits;
+}
+
 static inline void usbd_clear_all_ep_intsts(void)
 {
 	uint8_t i;
@@ -1590,6 +1605,8 @@ static int udc_nct_ep_disable(const struct device *dev,
 static int udc_nct_ep_set_halt(const struct device *dev,
 				 struct udc_ep_config *const cfg)
 {
+	unsigned int key;
+
 	LOG_DBG("Set halt ep 0x%02x", cfg->addr);
 
 	if (USB_EP_GET_IDX(cfg->addr) == 0U) {
@@ -1601,7 +1618,11 @@ static int udc_nct_ep_set_halt(const struct device *dev,
 		return 0;
 	}
 
+	key = irq_lock();
 	cfg->stat.halted = true;
+	usbd_set_ep_rspctl(USB_EP_GET_IDX(cfg->addr) - 1U,
+			   BIT(NCT_USBD_EPRSPCTL_HALT));
+	irq_unlock(key);
 
 	return 0;
 }
@@ -1610,9 +1631,25 @@ static int udc_nct_ep_set_halt(const struct device *dev,
 static int udc_nct_ep_clear_halt(const struct device *dev,
 				   struct udc_ep_config *const cfg)
 {
+	unsigned int key;
+	int err;
+
 	LOG_DBG("Clear halt ep 0x%02x", cfg->addr);
 
+	if (USB_EP_GET_IDX(cfg->addr) == 0U) {
+		cfg->stat.halted = false;
+		return 0;
+	}
+
+	key = irq_lock();
 	cfg->stat.halted = false;
+	usbd_set_ep_rspctl(USB_EP_GET_IDX(cfg->addr) - 1U,
+			   BIT(NCT_USBD_EPRSPCTL_TOGGLE));
+	err = udc_nct_kick_ep_sync(dev, cfg);
+	irq_unlock(key);
+	if (err != 0) {
+		LOG_WRN("Resume ep 0x%02x after clear halt failed: %d", cfg->addr, err);
+	}
 
 	return 0;
 }
