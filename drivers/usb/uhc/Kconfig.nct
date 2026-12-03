@@ -1,0 +1,46 @@
+# Copyright (c) 2026 Nuvoton Technology Corporation.
+# SPDX-License-Identifier: Apache-2.0
+
+config UHC_NCT
+	bool "Nuvoton NCT USB host controller driver"
+	default y
+	depends on DT_HAS_NUVOTON_NCT_UHC_ENABLED
+	select EVENTS
+	select PINCTRL
+	help
+	  Nuvoton NCT OHCI compatible USB 1.1 host controller driver.
+
+if UHC_NCT
+
+config UHC_NCT_THREAD_STACK_SIZE
+	int "Nuvoton NCT UHC driver internal thread stack size"
+	default 1024
+	help
+	  Size of the stack used in the driver thread that handles controller
+	  events and transfer completions.
+
+config UHC_NCT_THREAD_PRIORITY
+	int "Nuvoton NCT UHC driver internal thread priority"
+	default 2
+	help
+	  Cooperative priority of the driver thread, used as K_PRIO_COOP(n).
+
+config UHC_NCT_MAX_TDS
+	int "Number of OHCI transfer descriptors"
+	range 8 128
+	default 32
+	help
+	  Number of general transfer descriptors (TDs) shared by all
+	  endpoints. A control transfer uses up to three TDs plus one dummy
+	  TD per endpoint descriptor, a bulk or interrupt transfer needs one
+	  TD per 4096 bytes of data.
+
+config UHC_NCT_MAX_EDS
+	int "Number of OHCI endpoint descriptors"
+	range 2 32
+	default 8
+	help
+	  Number of endpoint descriptors (EDs). One ED is used for each
+	  endpoint with a pending transfer.
+
+endif # UHC_NCT
