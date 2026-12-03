@@ -15,8 +15,11 @@ config SOC_SERIES_NCT68
 config USBH_OHCI
     bool "Enable Nuvoton NCT USB OHCI Host Driver"
     default y
+    depends on !UHC_NCT
     help
       Enable support for USB OHCI host controller.
+      This vendor host stack and the Zephyr UHC driver (UHC_NCT)
+      use the same controller and are mutually exclusive.
       
 config USBH_HID
     bool "Enable USB Host HID"
