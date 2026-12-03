@@ -143,6 +143,8 @@
 
 &usbh {
     status = "okay";
+    pinctrl-0 = <&usbh_usbsw_sel &usbh_phy_ponrst>;
+    pinctrl-names = "default";
 };
 
 // &spip1 {
