@@ -18,7 +18,7 @@ extern unsigned long __ram_code_ram_start__;
 //extern unsigned long __ram_code_ram_end__;
 
 
-__attribute__((section(".header"))) struct FIRMWARE_HEDAER_TYPE fw_header = {
+__attribute__((section(".header"), used)) struct FIRMWARE_HEDAER_TYPE fw_header = {
 	.hUserFWEntryPoint = (uint32_t)(&_vector_table),
 	.hUserFWRamCodeFlashStart = (uint32_t)(&__ram_code_flash_start__),
 	.hUserFWRamCodeFlashEnd = (uint32_t)(&__ram_code_flash_end__),
